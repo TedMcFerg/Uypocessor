@@ -20,7 +20,10 @@ import sys
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from uypocessor.relation_discovery import Discovery
 
 # Support direct execution as `python uypocessor/evaluator.py --selftest`
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -137,6 +140,7 @@ class UypoStall:
     record_id: str = field(default_factory=lambda: f"stl-{_new_id()}")
     # Host-only. Keep the v6 value, equality and serialized stall unchanged.
     resolution: Resolution | None = field(default=None, repr=False, compare=False)
+    discovery: Discovery | None = field(default=None, repr=False, compare=False)
 
     def to_plain(self) -> dict[str, Any]:
         return {
@@ -1466,7 +1470,7 @@ class UypoEvaluator:
         # --- Access, Indexing, Calls & Trailing Blocks ---
         if isinstance(node, AttrAccess):
             # Only the immediate callee is a call. In A.B.C(), B is a read.
-            return self._eval_attr(self._eval_expr(node.target, env), node.attr, call_site or node)
+            return self._eval_attr(self._eval_expr(node.target, env), node.attr, call_site or node, env)
         if isinstance(node, IndexAccess):
             return self._eval_index(self._eval_expr(node.target, env), self._eval_expr(node.index, env))
         if isinstance(node, CallExpr):
@@ -1692,7 +1696,7 @@ class UypoEvaluator:
     # ------------------------------------------------------------------
 
     def _eval_attr(self, target: Any, attr: str,
-                   site: AttrAccess | CallExpr | TrailingBlockExpr) -> Any:
+                   site: AttrAccess | CallExpr | TrailingBlockExpr, env: Env) -> Any:
         if attr == "Is":
             return BoundMethod(target, "Is")
 
@@ -1731,6 +1735,10 @@ class UypoEvaluator:
                 target, site, effect=self._effect_stack[-1][0],
                 in_transaction=self._in_transaction, original_reason=stall.reason,
             )
+            if stall.resolution.observation == "Missing_Relation" and self.resolver.mode != "Strict":
+                # The caller's aliases and temporary instances may disappear on rollback.
+                from uypocessor.relation_discovery import discover_relations
+                stall.discovery = discover_relations(self, env, target, site, stall.resolution)
             raise _StallSignal(stall)
 
         if isinstance(target, UypoRecord):

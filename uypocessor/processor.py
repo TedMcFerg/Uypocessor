@@ -10,6 +10,7 @@ from pathlib import Path
 from .evaluator import (
     FunctionDef, StructureDef, UypoEvaluator, UypoModule, UypoStall, stable_ids, to_plain_data,
 )
+from .relation_discovery import Discovery
 from .relation_resolver import RelationResolver, Resolution
 from .uypo_loader import UypoLoader
 from .uypo_parser import DictionaryDecl, FunctionDecl, RelationDecl, StructureDecl, UypoParser
@@ -29,6 +30,7 @@ class Result:
     surface: str = "Canonical"
     revision: int = 0
     resolution: Resolution | None = None
+    discovery: Discovery | None = None
 
 
 class Processor:
@@ -165,7 +167,7 @@ class Processor:
                 resolution = value.resolution
                 if resolution is not None:
                     resolution = replace(resolution, base_revision=self.revision)
-                return Result(False, stall=value.to_plain(), resolution=resolution)
+                return Result(False, stall=value.to_plain(), resolution=resolution, discovery=value.discovery)
             result = Result(True, to_plain_data(value), emitted=tuple(map(to_plain_data, self.workspace.host.emitted)))
             # Fail before committing if a value cannot be returned by the JSON interface.
             json.dumps((result.value, result.emitted), allow_nan=False)

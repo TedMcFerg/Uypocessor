@@ -59,7 +59,9 @@ Run a lookup against the greenhouse in memory. This intentionally exits with sta
 python -m uypocessor --project examples/greenhouse --db :memory: --language 7.0 --mode Open --eval "Tank.Can_Water(6, 3)" --json
 ```
 
-The [resolver](uypocessor/relation_resolver.py) preserves the original stall. The additional [resolution](docs/master_dictionary_v7.md#capture-a-missing-operation) identifies `Irrigation.Reservoir.Can_Water` and recommends `Request_Relation_Draft`. No model runs or code gets installed.
+The [resolver](uypocessor/relation_resolver.py) preserves the original stall. The additional [resolution](docs/master_dictionary_v7.md#capture-a-missing-operation) identifies `Irrigation.Reservoir.Can_Water` and reports the v7 policy for the call.
+
+[Relation discovery](docs/relation_discovery.md) first looks for existing expressions. Here it suggests `Tank.Liters >= Garden.Required(6, 3)` from the first check in `Water`. Suggestions are advisory. No model runs, no water is consumed and the call stays unresolved.
 
 ## Input and review
 

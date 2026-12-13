@@ -18,6 +18,8 @@ def display(result, use_json=False):
         payload = asdict(result)
         if result.resolution is None:
             payload.pop("resolution")
+        if result.discovery is None:
+            payload.pop("discovery")
         print(json.dumps(payload, ensure_ascii=False))
     elif result.ok:
         for value in result.emitted:
@@ -29,8 +31,14 @@ def display(result, use_json=False):
         print(f"{detail['reason']} — {detail.get('detail', '')}", file=sys.stderr)
         if result.resolution is not None:
             miss = result.resolution
+            action = miss.action
+            if result.discovery and result.discovery.status != "No_Match":
+                action = result.discovery.status
             print(f"{miss.observation} at {miss.span.line}:{miss.span.col} "
-                  f"({miss.receiver_type}.{miss.member}) — {miss.action}", file=sys.stderr)
+                  f"({miss.receiver_type}.{miss.member}) — {action}", file=sys.stderr)
+        if result.discovery is not None:
+            for hit in result.discovery.suggestions:
+                print(f"  {hit.kind} — {hit.expression} ({hit.reason})", file=sys.stderr)
         if detail.get("snippet"):
             print(detail["snippet"], file=sys.stderr)
     return 0 if result.ok else 1
