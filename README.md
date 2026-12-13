@@ -65,6 +65,8 @@ The [resolver](uypocessor/relation_resolver.py) preserves the original stall. Th
 
 If you want a reusable definition after reviewing those suggestions, [draft a relation](docs/relation_generator.md) with `:relation` in a v7 Open console or `Processor.generate_relation` in Python. Supply a declaration yourself or request one from local Ollama. The generator returns a candidate and its required checks. It never runs or installs the declaration.
 
+[Validate the draft](docs/relation_validator.md) with `:validate` or `Processor.validate_relation`. Supply two independent test cases. The validator runs them in disposable workspaces, checks for changes through aliases and repeats each test from the journal. A passing trial requests review. The original call stays unresolved.
+
 ## Input and review
 
 - Files and batch expressions use strict Uypocode by default. The console and `--guided --eval` also accept precise English such as `What is Tank.Liters?`. Loose shorthand such as `Structure Table : legs=4, top=flat` produces a deferred sketch.

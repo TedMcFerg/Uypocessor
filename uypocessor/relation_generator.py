@@ -205,7 +205,7 @@ def _syntax(value):
     return value
 
 
-def _screen_body(decl, effect, vocabulary, operations, env):
+def _screen_body(decl, effect, vocabulary, operations, env, *, inspect_call=None):
     """Conservative syntax gate. Transitive effects still require independent trials."""
     locals_ = {p.name for p in decl.params}
     reserved = {"Self", "Host", "Workspace", "Core"}
@@ -234,6 +234,8 @@ def _screen_body(decl, effect, vocabulary, operations, env):
             if op and ((effect == "Pure" and "Read" in op.effects)
                        or bind_arguments(op.decl.params, node.args) is None):
                 raise GenerationError("Helper effect or arguments do not match.")
+            if inspect_call is not None:
+                inspect_call(name, op)
             walk(node.args)
         elif isinstance(node, ast.AttrAccess):
             if isinstance(node.target, ast.VarRef) and node.target.name == "Self":
@@ -315,5 +317,9 @@ def generate_relation(processor: Processor, failure: Result, *, intent: str, exa
     if _context(processor, _scope(processor, failure), request)[0] != context_id:
         raise GenerationError("Workspace context changed during generation.")
     checks = _CHECKS + (("Independent_Of_State",) if effect == "Pure" else ())
-    identity = _digest([source, asdict(request), checks, origin, miss.base_revision, context_id])
-    return Candidate(identity, request, source, origin, effect, miss.base_revision, context_id, checks)
+    return _identify(request, source, origin, effect, miss.base_revision, context_id, checks)
+
+
+def _identify(request, source, origin, effect, revision, context_id, checks):
+    identity = _digest([source, asdict(request), checks, origin, revision, context_id])
+    return Candidate(identity, request, source, origin, effect, revision, context_id, checks)

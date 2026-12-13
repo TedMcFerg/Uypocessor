@@ -1,6 +1,7 @@
 """Project API with a deterministic, append-only SQLite program journal."""
 from __future__ import annotations
 
+from copy import copy
 import json
 import sqlite3
 import uuid
@@ -11,7 +12,7 @@ from .evaluator import (
     FunctionDef, StructureDef, UypoEvaluator, UypoModule, UypoStall, stable_ids, to_plain_data,
 )
 from .relation_discovery import Discovery
-from . import relation_generator
+from . import relation_generator, relation_validator
 from .relation_resolver import RelationResolver, Resolution
 from .uypo_loader import UypoLoader
 from .uypo_parser import DictionaryDecl, FunctionDecl, RelationDecl, StructureDecl, UypoParser
@@ -111,6 +112,24 @@ class Processor:
     def generate_relation(self, failure: Result, **contract) -> relation_generator.Candidate:
         """Produce an inert human or Ollama candidate for this processor's last missing call."""
         return relation_generator.generate_relation(self, failure, **contract)
+
+    def validate_relation(self, candidate: relation_generator.Candidate, *, example, counterexample):
+        """Check explicit fixtures in disposable replays, without accepting the draft."""
+        return relation_validator.validate_relation(
+            self, candidate, example=example, counterexample=counterexample)
+
+    def _preview_loader(self):
+        """Rebuild from the journal. Only the read-only replay step uses the connection."""
+        preview = copy(self)
+        preview._reset()
+        preview.loader.index = self.loader.index.copy()
+        preview.loader.by_name = {k: list(v) for k, v in self.loader.by_name.items()}
+        preview._sync()
+        if preview.revision != self.revision:
+            raise ProjectError("Stale journal during validation.")
+        preview.loader.evaluator.max_steps = self.max_steps
+        preview.workspace.host.granted_capabilities.clear()
+        return preview.loader
 
     def _reset(self):
         # Share only frozen ASTs. Replaying with fresh environments also restores

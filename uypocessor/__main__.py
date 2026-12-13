@@ -73,13 +73,16 @@ HELP = """Enter Uypocode, precise English or a loose sketch. Use :run for a mult
 :preview <source>      Try a command without committing it
 :ask <request>         Request a draft from local Ollama when configured
 :relation <json>       Draft one relation from the last v7 Open miss. Never executes it.
-:accept / :reject      Apply or discard the current :ask draft
+:validate <json>       Check the last relation draft against example and counterexample fixtures
+:accept                Apply only the current :ask draft
+:reject                Discard the current draft
 :quit                  Close this workspace"""
 
 
 def console(proc, model=None):
     print(HELP)
     pending = None
+    candidate = None
     while True:
         try:
             line = input(f"uypo[{proc.revision}]> ").strip()
@@ -100,6 +103,7 @@ def console(proc, model=None):
                 print(proc.schema(max_chars=12000))
             elif command == ":reject":
                 pending = None
+                candidate = None
                 print("Draft discarded.")
             elif command == ":accept":
                 if pending is None:
@@ -108,7 +112,16 @@ def console(proc, model=None):
                 source, revision = pending
                 pending = None
                 display(proc.execute(source, expected_revision=revision))
+            elif command == ":validate":
+                if candidate is None or proc.last_relation_miss is None:
+                    raise ValueError("First request a relation draft with :relation.")
+                fixtures = json.loads(arg)
+                if not isinstance(fixtures, dict) or set(fixtures) != {"example", "counterexample"}:
+                    raise ValueError("Expected example and counterexample fixtures.")
+                trial = proc.validate_relation(candidate, **fixtures)
+                print(json.dumps(trial.to_dict(), ensure_ascii=False, indent=2))
             elif command == ":relation":
+                candidate = None
                 pending = None  # A relation candidate never enters the legacy :accept path.
                 if proc.last_relation_miss is None:
                     raise ValueError("First submit a missing instance call in v7 Open mode.")
@@ -125,6 +138,7 @@ def console(proc, model=None):
                 print(json.dumps({"candidate": candidate.to_dict(), "required_checks": candidate.required_checks,
                                   "next_step": "Run_Checks"}, ensure_ascii=False, indent=2))
             elif command == ":ask":
+                candidate = None
                 pending = None
                 if not model:
                     print("Start with --ollama-model NAME to enable local proposals.")
@@ -145,6 +159,7 @@ def console(proc, model=None):
             elif command.startswith(":"):
                 print("Unknown command. Try :help.")
             else:
+                candidate = None
                 display(proc.execute(line, guided=True))
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             print(f"Unable to complete command — {exc}", file=sys.stderr)

@@ -58,6 +58,6 @@ A candidate must parse as one declaration for the requested member, match the ca
 
 `candidate.to_dict()` provides the [v7 master dictionary](master_dictionary_v7.md) fields. The candidate ID binds the canonical declaration, contract, required checks, origin, revision and context. The console prints these fields under `candidate`, alongside `required_checks` and `next_step`.
 
-**Run_Checks** means the checks are pending. The example and counterexample are text describing expected behavior. Independent trials still need to verify them, check effects and state, and replay the candidate before review. Generation leaves the original call unresolved and the journal untouched. It never evaluates, approves or installs the candidate. The console clears any pending `:ask` draft when you use `:relation`, so `:accept` cannot apply a relation candidate.
+**Run_Checks** means the checks are pending. The example and counterexample are text describing expected behavior. Use the [validator](relation_validator.md) to supply concrete test cases, check effects and state, and replay the candidate before review. Generation leaves the original call unresolved and the journal untouched. It never evaluates, approves or installs the candidate. The console clears any pending `:ask` draft when you use `:relation`, so `:accept` cannot apply a relation candidate.
 
 Run the [offline tests](../tests/test_relation_generator.py) with `python -m unittest discover -s tests -p test_relation_generator.py -v`.
