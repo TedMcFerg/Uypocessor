@@ -1,0 +1,32 @@
+// @uypo-kind: dictionary
+Dictionary Persistence_Bridge {
+    "Check snapshot identity and schema before restoring an instance."
+    Version = "2.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [Assert_Schema_Match, Describe, Restore_Checked]
+
+    Boundary {
+        Models = "Checkpoints within the active workspace"
+        Does_Not_Grant = ["Raw_SQL", "Filesystem_Access", "Cross_Instance_Restore"]
+    }
+
+    Function Assert_Schema_Match(Envelope: Record, Expected_Version: Text = "1.0.0") -> Boolean : Pure {
+        Must Envelope.Schema_Version == Expected_Version Else "Schema_Version_Mismatch"
+        True
+    }
+
+    Function Describe(Point: Snapshot) -> Record : Pure {
+        (Snapshot_ID = Point.Snapshot_ID, Instance_ID = Point.Instance_ID,
+            Schema_Version = Point.Schema_Version, Checksum = Point.Checksum, Label = Point.Label)
+    }
+
+    Function Restore_Checked(Target: Any, Point: Snapshot, Expected_Version: Text) -> Any : Write {
+        Must Target.Instance_ID == Point.Instance_ID Else "Instance_Mismatch"
+        Assert_Schema_Match(Describe(Point), Expected_Version)
+        Target.Restore(Point)
+        Target
+    }
+}

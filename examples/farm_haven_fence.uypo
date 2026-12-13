@@ -1,0 +1,36 @@
+// @uypo-kind: world
+// "Build a fence around the pasture using wood from the barn."
+// This standalone example models boards only. The counts are scenario inputs.
+Import Systems@"0.1.0"
+Import Recursion@"0.1.0"
+Import Evidence_And_Inquiry@"1.0.0" as Inquiry
+
+Starting_Count := 46
+Barn := Systems.Default_Stock("Barn", "boards", Level = Starting_Count)
+Fence := Systems.Default_Stock("Pasture fence", "boards")
+Estimate := Systems.Assess_Supply(Barn, 42..48)
+Must Barn.Level == Starting_Count and Fence.Level == 0 Else "Estimate_Moved_Stock"
+
+// Count four stretches after allowing for a gate. Each panel uses four boards.
+Panels := Recursion.Fold([3, 3, 3, 2], 0, { Acc + It })
+Required := Panels * 4
+Check := Systems.Assess_Supply(Barn, Required)
+
+Ledger := Inquiry.Default_Inquiry_Ledger("Pasture fence")
+Survey := Ledger.Register_Source(Inquiry.Source_Artifact.New("survey", "Panel count and barn inventory", "Measurement"))
+Claim := Ledger.Register_Claim(Inquiry.Claim.New("supply", "The barn holds enough boards for the measured fence."))
+Claim.Add_Falsifier(Inquiry.Falsifier.New("short", "Usable boards fall below " + Str(Required),
+    Triggered = Check.Status == "Insufficient", Triggered_By = If Check.Status == "Insufficient" { "survey" } Else { Null }))
+If Check.Status == "Sufficient" {
+    Claim.Support("count", Survey, Str(Barn.Level) + " usable boards cover " + Str(Required) + " required.",
+        Inference_Type = "Deductive", Verified = True)
+}
+Audit := Ledger.Audit_Claim("supply", Require_Falsifier = True)
+Must Audit.Passed and Check.Status == "Sufficient" Else "Survey_Required"
+
+Before := Barn.Level + Fence.Level
+Receipt := Systems.Transfer(Barn, Fence, Required)
+Must Barn.Level + Fence.Level == Before Else "Board_Count_Changed"
+Summary := (Estimate = Estimate.Status, Panels = Panels, Audit = Audit.Resulting_Status,
+    Installed = Fence.Level, Left_In_Barn = Barn.Level)
+Summary

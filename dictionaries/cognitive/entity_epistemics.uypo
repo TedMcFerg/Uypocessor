@@ -1,0 +1,110 @@
+// @uypo-kind: dictionary
+Import Evidence_And_Inquiry@"1.0.0" as Inquiry
+
+Dictionary Entity_Epistemics {
+    "Audit authorship and source coverage before testing an Entity axiom against an objection."
+    Version = "0.1.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = ["Evidence_And_Inquiry@1.0.0"]
+    Requires = []
+    Exports = [Source_Record, Axiom_Node, Bounded_Lens, Ledger_Diff, Verify_Bounds, Commit_Diff]
+
+    Boundary {
+        Models = "Declared source bounds, circular support and recorded objections"
+        Does_Not_Grant = ["Inferred_Authorship", "Silent_Axiom_Overwrite", "Archive_Access", "Persistent_Writes"]
+    }
+
+    Structure Source_Record : Read_Only {
+        Title: Text
+        Authorship: Text
+        Bounds_Verified: Boolean = False
+        Truncated_At: Text? = Null
+        Registry_Tier: Text = "Distilled"
+        Epistemic_Role: Text = "Foil"
+        Authorship_Notes: Text = ""
+    }
+
+    Function Verify_Bounds(Source: Source_Record) -> Boolean : Pure {
+        Must Source.Is(Source_Record) Else "Invalid_Source_Record"
+        Must Source.Title.Trim() != "" Else "Missing_Title"
+        Must ["Human", "AI", "Hybrid", "Unknown"].Contains(Source.Authorship) Else "Invalid_Authorship"
+        Must Source.Bounds_Verified and Source.Truncated_At == Null Else Stall(
+            Reason = "Unverified_Archive_Bounds", Source = Source.Title,
+            Detail = Str(Source.Truncated_At), Resume_Hint = "Check the remaining source before using it."
+        )
+        Must Source.Registry_Tier != "Rejected_Duplicate" Else "Rejected_Duplicate"
+        Must ["Layer_0", "Distilled"].Contains(Source.Registry_Tier) Else "Invalid_Registry_Tier"
+        Must Source.Registry_Tier != "Layer_0" or Source.Authorship == "Human" Else "Layer_0_Requires_Human"
+        True
+    }
+
+    Relation Source_Record.As_Artifact(Artifact_ID: Text, Location_Ref: Text) -> Inquiry.Source_Artifact : Read {
+        Verify_Bounds(Self)
+        Must Artifact_ID.Trim() != "" and Location_Ref.Trim() != "" Else "Missing_Source_Reference"
+        Inquiry.Source_Artifact.New(Artifact_ID, Self.Title, "Document", Location_Ref,
+            Notes = Self.Authorship + " / " + Self.Registry_Tier + " / " + Self.Epistemic_Role)
+    }
+
+    Structure Axiom_Node {
+        Name: Text
+        Statement: Text
+        Load_State: Text = "Working_Hypothesis"
+        Supporting: List<Source_Record> = []
+        Contradicting: List<Source_Record> = []
+        Objections: List<Text> = []
+        Circularity_Flag: Boolean = False
+    }
+
+    Relation Axiom_Node.Check_Circularity() -> Any : Write {
+        Self.Supporting.Each(S) { Verify_Bounds(S) }
+        Self.Circularity_Flag = not Self.Supporting.Any(S => S.Authorship == "Human")
+        If Self.Circularity_Flag {
+            Return Productive_Stall(Reason = "Origin_Circularity", Yield = Self.Name + " lacks independent human support.")
+        }
+        True
+    }
+
+    Relation Axiom_Node.Stress_Test(Counter: Source_Record, Objection: Text) -> Axiom_Node : Write {
+        Verify_Bounds(Counter)
+        Must Counter.Authorship != "Unknown" Else "Unknown_Authorship"
+        Must Objection.Trim() != "" Else "Missing_Objection"
+        Self.Contradicting = Self.Contradicting.Append(Counter)
+        Self.Objections = Self.Objections.Append(Objection)
+        Self.Load_State = "Under_Stress"
+        Self
+    }
+
+    Structure Bounded_Lens : Read_Only {
+        Label: Text
+        Anchor_Sources: List<Source_Record> = []
+        Time_Window: Text
+        Prohibitions: List<Text> = []
+    }
+
+    // Package a request for review. No generated critique or automatic acceptance.
+    Relation Bounded_Lens.Collide(Target: Source_Record) -> Semantic_Proposal : Write {
+        Must Self.Label.Trim() != "" and Self.Time_Window.Trim() != "" Else "Unbounded_Lens"
+        Must not Self.Anchor_Sources.Is_Empty() Else "Missing_Anchor"
+        Self.Anchor_Sources.Each(S) { Verify_Bounds(S) }
+        Verify_Bounds(Target)
+        Semantic_Proposal(Content = (Lens = Self.Label, Anchors = Self.Anchor_Sources,
+            Window = Self.Time_Window, Prohibitions = Self.Prohibitions, Target = Target),
+            Confidence = 0, Rationale = "Review the target within the recorded lens and assess the objection separately.")
+    }
+
+    Structure Ledger_Diff : Read_Only {
+        Snapshot_ID: Text
+        Trigger: Text
+        Provenance_Changes: List<Text> = []
+        Axiom_Changes: List<Text> = []
+        New_Productive_Stalls: List<Text> = []
+        Run_Profile: Text
+    }
+
+    Function Commit_Diff(Snapshot_ID: Text, Trigger: Text, Provenance_Changes: List<Text> = [],
+        Axiom_Changes: List<Text> = [], New_Productive_Stalls: List<Text> = []) -> Ledger_Diff : Pure {
+        Must Snapshot_ID.Trim() != "" and Trigger.Trim() != "" Else "Incomplete_Diff"
+        Ledger_Diff.New(Snapshot_ID, Trigger, Provenance_Changes, Axiom_Changes, New_Productive_Stalls, Host.Profile)
+    }
+}

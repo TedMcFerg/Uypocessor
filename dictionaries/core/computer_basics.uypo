@@ -1,0 +1,136 @@
+// @uypo-kind: dictionary
+Dictionary Computer_Basics {
+    "Ordered collections, integer sequences and reproducible simulation draws."
+    Version = "1.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [Queue, Stack, Unique_Set, PRNG_Stream, Range, Clamp, Unique_List, Sort_List]
+
+    Boundary {
+        Models = "Deterministic operations on in-memory values"
+        Does_Not_Grant = ["Host_IO", "Cryptographic_Randomness", "Unbounded_Ranges"]
+    }
+
+    Structure Queue {
+        Items: List<Any> = []
+    }
+
+    Relation Queue.Enqueue(Item: Any) -> Queue : Write {
+        Self.Items = Self.Items.Append(Item)
+        Self
+    }
+
+    Relation Queue.Peek() -> Any : Read {
+        Must not Self.Items.Is_Empty() Else "Queue_Empty"
+        Self.Items.First()
+    }
+
+    Relation Queue.Dequeue() -> Any : Write {
+        Head := Self.Peek()
+        Self.Items = Self.Items.Slice(1)
+        Head
+    }
+
+    Structure Stack {
+        Items: List<Any> = []
+    }
+
+    Relation Stack.Push(Item: Any) -> Stack : Write {
+        Self.Items = Self.Items.Append(Item)
+        Self
+    }
+
+    Relation Stack.Peek() -> Any : Read {
+        Must not Self.Items.Is_Empty() Else "Stack_Empty"
+        Self.Items.Last()
+    }
+
+    Relation Stack.Pop() -> Any : Write {
+        Top := Self.Peek()
+        Self.Items = Self.Items.Slice(0, -1)
+        Top
+    }
+
+    Structure Unique_Set {
+        Items: List<Any> = []
+    }
+
+    Relation Unique_Set.Insert(Item: Any) -> Boolean : Write {
+        If Self.Items.Contains(Item) { Return False }
+        Self.Items = Self.Items.Append(Item)
+        True
+    }
+
+    Relation Unique_Set.Remove_Item(Item: Any) -> Boolean : Write {
+        If not Self.Items.Contains(Item) { Return False }
+        Self.Items = Self.Items.Remove(Item)
+        True
+    }
+
+    Function Unique_List(Items: List<Any>) -> List<Any> : Pure {
+        Items.Unique()
+    }
+
+    Function Clamp(Val: Number, Low: Number, High: Number) -> Number : Pure {
+        Must Type_Of(Val) == "Number" and Type_Of(Low) == "Number" and Type_Of(High) == "Number" Else "Number_Required"
+        Must Low <= High Else "Invalid_Bounds"
+        Max(Low, Min(High, Val))
+    }
+
+    Function Is_Integer(N: Any) -> Boolean : Pure {
+        Type_Of(N) == "Number" and N % 1 == 0
+    }
+
+    // Stop is exclusive. Bound work before entering the loop.
+    Function Range(Start: Number, Stop: Number, Step: Number = 1) -> List<Number> : Pure {
+        Must Is_Integer(Start) and Is_Integer(Stop) and Is_Integer(Step) Else "Integer_Required"
+        Must Step != 0 Else "Zero_Step"
+        Span := Stop - Start
+        If (Step > 0 and Span <= 0) or (Step < 0 and Span >= 0) { Return [] }
+        Must Abs(Span) <= 1024 * Abs(Step) Else "Range_Too_Large"
+        Out := []
+        Ratio := Span / Step
+        Count := Ratio.Ceil()
+        Count.Times(I) { Out = Out.Append(Start + I * Step) }
+        Out
+    }
+
+    // Stable insertion sort on a fresh list. Mixed keys stall on comparison.
+    Function Sort_List(Items: List<Any>, Descending: Boolean = False) -> List<Any> : Pure {
+        Out := []
+        Items.Each(Value) {
+            I := Out.Length()
+            While I > 0 {
+                Prev := Out[I - 1]
+                If Descending {
+                    If Prev >= Value { Break }
+                } Else {
+                    If Prev <= Value { Break }
+                }
+                I = I - 1
+            }
+            Out = Out.Slice(0, I).Append(Value).Concat(Out.Slice(I))
+        }
+        Out
+    }
+
+    Structure PRNG_Stream {
+        Seed: Number = 1
+        State: Number? = Null
+    }
+
+    Relation PRNG_Stream.Next_Float() -> Number : Write {
+        Prior := If Self.State == Null { Self.Seed } Else { Self.State }
+        Must Is_Integer(Prior) and Prior >= 0 and Prior < 4294967296 Else "Invalid_PRNG_State"
+        Self.State = (1664525 * Prior + 1013904223) % 4294967296
+        Self.State / 4294967296
+    }
+
+    Relation PRNG_Stream.Next_Int(Min: Number, Max: Number) -> Number : Write {
+        Must Is_Integer(Min) and Is_Integer(Max) and Min <= Max Else "Invalid_Range"
+        Scaled := Self.Next_Float() * (Max - Min + 1)
+        Min + Scaled.Floor()
+    }
+}

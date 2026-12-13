@@ -1,0 +1,163 @@
+// @uypo-kind: test
+Import Test_Harness@"1.0.0" as T
+Import Computer_Basics@"1.0.0" as Basics
+Import Recursion@"0.1.0" as R
+Import Systems@"0.1.0" as S
+Import Evidence_And_Inquiry@"1.0.0" as Inquiry
+Import Entity_Epistemics@"0.1.0" as Entity
+Import Processor_Kernel@"0.1.0" as Kernel
+Import Host_Broker@"2.0.0" as Broker
+Import Persistence_Bridge@"2.0.0" as DB
+
+Suite := T.Default_Test_Suite("Native library")
+Suite.Add_Fixture(T.Fixture.New("barn", { S.Default_Stock("Barn", "boards", 46) }))
+
+Suite.Add_Case(T.Test_Case.New("collections", "FIFO, LIFO and strict uniqueness", {
+    Q := Basics.Queue.New().Enqueue(4).Enqueue(5)
+    Stack := Basics.Stack.New().Push(4).Push(5)
+    Set := Basics.Unique_Set.New()
+    [T.Assert_Eq(Q.Dequeue(), 4), T.Assert_Eq(Q.Peek(), 5),
+        T.Assert_Eq(Stack.Pop(), 5), T.Assert_Eq(Stack.Peek(), 4),
+        T.Assert_True(Set.Insert(True)), T.Assert_True(Set.Insert(1)),
+        T.Assert_Eq(Set.Insert(1), False), T.Assert_True(Set.Remove_Item(True)),
+        T.Assert_Eq(Set.Items, [1]), T.Expect_Stall({ Basics.Queue.New().Peek() }, "Queue_Empty")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("sequences", "Exclusive ranges, ordering and seeded draws", {
+    Stream := Basics.PRNG_Stream.New(Seed = 1)
+    [T.Assert_Eq(Basics.Range(7, 0, -2), [7, 5, 3, 1]),
+        T.Assert_Eq(Basics.Range(0, 4, -1), []),
+        T.Expect_Stall({ Basics.Range(0, 4, 0) }, "Zero_Step"),
+        T.Expect_Stall({ Basics.Range(0, 1025) }, "Range_Too_Large"),
+        T.Assert_Eq(Basics.Sort_List([1, 3, 1, 4], True), [4, 3, 1, 1]),
+        T.Assert_Eq(Basics.Unique_List([2, 2, 3]), [2, 3]),
+        T.Assert_Eq(Basics.Clamp(-4, 0, 1), 0),
+        T.Expect_Stall({ Basics.Clamp(~4, 0, 1) }, "Number_Required"),
+        T.Assert_Eq(Stream.Next_Int(1, 6), 2),
+        T.Assert_Eq(Stream.State, 1015568748)]
+}))
+
+Suite.Add_Case(T.Test_Case.New("supply", "Evaluate the entire demand interval", {
+    Barn := It
+    [T.Assert_Eq(S.Assess_Supply(Barn, 40..46).Status, "Sufficient"),
+        T.Assert_Eq(S.Assess_Supply(Barn, Band("long", Low = 47, High = 49)).Status, "Insufficient"),
+        T.Assert_Eq(S.Assess_Supply(Barn, 42..48).Max_Shortfall, 2),
+        T.Assert_Eq(S.Assess_Supply(Barn, ~46).Status, "Uncertain"),
+        T.Assert_Eq(Barn.Level, 46)]
+}, "barn"))
+
+Suite.Add_Case(T.Test_Case.New("inventory", "Underflow and overflow leave both stocks unchanged", {
+    Barn := It
+    Site := S.Default_Stock("Site", "boards", Capacity = 10)
+    [T.Expect_Stall({ S.Transfer(Barn, Site, 12) }, "Capacity_Exceeded"),
+        T.Expect_Stall({ S.Transfer(Barn, Site, 47) }, "Insufficient_Stock"),
+        T.Expect_Stall({ S.Transfer(Barn, Site, ~5) }, "Invalid_Amount"),
+        T.Expect_Stall({ S.Transfer(Barn, Barn, 1) }, "Same_Stock"),
+        T.Expect_Stall({ S.Transfer(Barn, S.Default_Stock("Shop", "kg"), 1) }, "Unit_Mismatch"),
+        T.Assert_Eq([Barn.Level, Site.Level], [46, 0]),
+        T.Assert_Eq(S.Transfer(Barn, Site, 10).Remaining, 36),
+        T.Assert_Eq(Site.Level, 10)]
+}, "barn"))
+
+Suite.Add_Case(T.Test_Case.New("flow", "Project a rate before updating the level", {
+    Barn := It
+    Rate := S.Flow.New(Inflow = 2, Outflow = 5, Duration = 2)
+    [T.Assert_Eq(Barn.Project(Rate), 40), T.Assert_Eq(Barn.Level, 46),
+        T.Assert_Eq(Barn.Advance(Rate), 40),
+        T.Expect_Stall({ Barn.Advance(S.Flow.New(Outflow = 41)) }, "Insufficient_Stock"),
+        T.Assert_Eq(Barn.Level, 40)]
+}, "barn"))
+
+Suite.Add_Case(T.Test_Case.New("feedback", "Separate cycles, limits, convergence and parked work", {
+    [T.Assert_Eq(R.Until_Stable(1, { Return 1 - It }).Status, "Cycle"),
+        T.Assert_Eq(R.Until_Stable(1, { It + 1 }, Max_Steps = 3).Trace, [1, 2, 3, 4]),
+        T.Assert_Eq(R.Feed_Back(1, 4, 3, Max_Steps = 5).Status, "Depth_Limit"),
+        T.Assert_Eq(R.Feed_Back(0, 1, 0.5).Status, "Converged"),
+        T.Expect_Stall({ R.Until_Stable(1, { It }, Max_Steps = 0) }, "Invalid_Depth"),
+        T.Expect_Productive_Stall(R.Until_Stable(0, { Productive_Stall("Need_Data") }), "Need_Data"),
+        T.Assert_Eq(R.Fold([2, 3, 4], 1, { Return Acc * It }), 24),
+        T.Assert_Eq(R.Cascade_Through(3, [{ It * 2 }, { It + 4 }]), 10)]
+}))
+
+Suite.Add_Case(T.Test_Case.New("inquiry", "A challenge preserves earlier support and a falsifier takes priority", {
+    L := Inquiry.Default_Inquiry_Ledger()
+    A := L.Register_Source(Inquiry.Source_Artifact.New("a", "Count", "Measurement"))
+    C := L.Register_Claim(Inquiry.Claim.New("x", "All boards are usable."))
+    C.Support("a1", A, "Initial count")
+    Missing := T.Expect_Stall({ L.Audit_Claim("x") }, "Unsupported_Leap")
+    Blank := T.Expect_Stall({ C.Support("a2", A, "  ") }, "Missing_Warrant")
+    C.Support("a2", A, "Every board passed visual inspection.", Verified = True)
+    Supported := L.Audit_Claim("x")
+    C.Challenge("a3", A, "One board failed the load test.", Verified = True)
+    Contested := L.Audit_Claim("x")
+    C.Add_Falsifier(Inquiry.Falsifier.New("f", "Any failed test", Triggered = True, Triggered_By = "a"))
+    [Missing, Blank, T.Assert_True(Supported.Passed), T.Assert_Eq(Supported.Unverified, 1),
+        T.Assert_Eq(Contested.Resulting_Status, "Contested"), T.Assert_Eq(Contested.Passed, False),
+        T.Expect_Stall({ L.Audit_Claim("x") }, "Falsifier_Triggered"), T.Assert_Eq(C.Status, "Refuted")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("register", "Require registered evidence and retain conflicting claims", {
+    L := Inquiry.Default_Inquiry_Ledger()
+    C := L.Register_Claim(Inquiry.Claim.New("x", "Open"))
+    L.Register_Claim(Inquiry.Claim.New("y", "Closed"))
+    A := L.Register_Source(Inquiry.Source_Artifact.New("a", "A", "Measurement"))
+    C.Support("s", Inquiry.Source_Artifact.New("a", "Different document", "Measurement"), "Map", Verified = True)
+    Bad := Inquiry.Evidence_Link.New("b", "bad", A, "Supports", "Deductive", "", 1, True)
+    Direct := Inquiry.Claim.New("bad", "Open", Support_Links = [Bad])
+    [T.Expect_Stall({ Direct.Audit_Chain() }, "Missing_Warrant"),
+        T.Expect_Stall({ L.Register_Source(A) }, "Duplicate_Source_ID"),
+        T.Expect_Stall({ L.Audit_Claim("x") }, "Unregistered_Source"),
+        T.Expect_Stall({ L.Record_Contradiction("pair", ["x", "x"], "duplicate") }, "Need_At_Least_Two_Claims"),
+        T.Expect_Productive_Stall(L.Record_Contradiction("pair", ["x", "y"], "Gate state").Marker, "Unresolved_Contradiction")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("origins", "Bounds and provenance remain explicit", {
+    A := Entity.Source_Record.New("Survey", "Human", True, Registry_Tier = "Layer_0")
+    B := Entity.Source_Record.New("Summary", "AI", True)
+    C := Entity.Source_Record.New("Page", "Human", False, "p.4")
+    X := Entity.Axiom_Node.New("Availability", "All boards are usable.", Supporting = [B])
+    Review := X.Check_Circularity()
+    X.Stress_Test(A, "One split end")
+    [T.Expect_Productive_Stall(Review, "Origin_Circularity"),
+        T.Assert_Eq(X.Statement, "All boards are usable."), T.Assert_Eq(X.Objections, ["One split end"]),
+        T.Assert_Eq(X.Load_State, "Under_Stress"), T.Assert_Eq(A.As_Artifact("a", "p.1").Title, A.Title),
+        T.Expect_Stall({ Entity.Verify_Bounds(C) }, "Unverified_Archive_Bounds", "Page"),
+        T.Expect_Stall({ Entity.Verify_Bounds(Entity.Source_Record.New("Copy", "Hybrid", True, Registry_Tier = "Layer_0")) }, "Layer_0_Requires_Human"),
+        T.Assert_True(Entity.Bounded_Lens.New("reading", [A], "day one").Collide(B).Is(-> Semantic_Proposal)),
+        T.Assert_Eq(Entity.Commit_Diff("s1", "inspection").Run_Profile, Host.Profile)]
+}))
+
+Suite.Add_Case(T.Test_Case.New("fifo", "Park a low-confidence task and requeue behind earlier arrivals", {
+    K := Kernel.Processor_State.New(Gate = Kernel.Confidence_Gate.New(Max_Feedback_Passes = 1))
+    K.Enqueue(Kernel.Work_Chunk.New("a", "count", 0.2))
+    K.Enqueue(Kernel.Work_Chunk.New("b", "move", 0.9, "structural"))
+    First := K.Step()
+    K.Revisit("a", 0.3)
+    Second := K.Step()
+    Third := K.Step()
+    [T.Assert_Eq(First.Decision, "productive_stall"), T.Assert_Eq(Second.Decision, "queue_proposal"),
+        T.Assert_Eq(Third.Pass_Count, 1), T.Assert_Eq(Third.Chunk_ID, "a"),
+        T.Expect_Stall({ K.Revisit("a", 0.99) }, "Feedback_Limit"),
+        T.Assert_Eq(K.Open_Stalls.Length(), 1), T.Expect_Stall({ K.Step() }, "Queue_Empty")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("focus", "Only loaded modules participate in the local focus window", {
+    K := Kernel.Default_Processor(200)
+    [T.Assert_Eq(K.Focus_Dictionary("S", 120), ["S"]),
+        T.Assert_Eq(K.Focus_Dictionary("R", 100), ["R"]),
+        T.Expect_Stall({ K.Focus_Dictionary("Missing") }, "Dictionary_Not_Loaded")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("budget", "Over-budget attempts leave usage unchanged", {
+    B := Broker.Default_Turn_Budget()
+    B.Record_Usage(Delta_Tools = 8, Delta_Prompt = 10)
+    [T.Expect_Stall({ B.Record_Usage(Delta_Tools = 1) }, "Budget_Exceeded"),
+        T.Expect_Stall({ B.Record_Usage(Delta_Prompt = -1) }, "Invalid_Budget_Metric"),
+        T.Assert_Eq([B.Used_Tool_Calls, B.Used_Prompt_Tokens, B.Used_Steps], [8, 10, 1]),
+        T.Expect_Stall({ DB.Assert_Schema_Match((Schema_Version = "0.1.0")) }, "Schema_Version_Mismatch")]
+}))
+
+Report := Suite.Run_Suite()
+Must Report.All_Passed Else Stall(Reason = "Dictionary_Test_Failed",
+    Detail = Report.Results.Filter(Run => Run.Status != "Passed").Map(Run => Run.Case_ID + " " + Run.Error_Detail).Join(", "))
+Report

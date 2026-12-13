@@ -1,0 +1,74 @@
+// @uypo-kind: dictionary
+Dictionary Host_Broker {
+    "Inspect local grants, and plan resource usage within one turn."
+    Version = "2.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [Standard_V6_Capabilities, Check_Capability, Default_Manifest,
+        Turn_Budget, Default_Turn_Budget]
+
+    Boundary {
+        Models = "The running host owns grants, dispatch, actual turn limits and UI confirmation"
+        Does_Not_Grant = ["New_Capabilities", "Arbitrary_Handlers", "Proposal_Acceptance", "Automatic_Retry"]
+    }
+
+    Function Standard_V6_Capabilities() -> List<Text> : Pure {
+        ["Emit", "Capture", "Clock", "Random", "File_Read", "File_Write", "Network", "Semantic_Provider", "External_Tool"]
+    }
+
+    Function Check_Capability(Token: Text) -> Boolean : Read {
+        Must Standard_V6_Capabilities().Contains(Token) Else "Unknown_Capability"
+        Must Host.Has_Capability(Token) Else Stall(Reason = "Missing_Capability", Source = "Host_Broker", Detail = Token)
+        True
+    }
+
+    Function Default_Manifest() -> Record : Read {
+        (Host_Profile = Host.Profile, Granted = Standard_V6_Capabilities().Filter(T => Host.Has_Capability(T)))
+    }
+
+    // Local planning only. HostToolsRuntime charges its own TurnBudget on dispatch.
+    Structure Turn_Budget {
+        Turn_ID: Text = "Turn_0"
+        Max_Steps: Number = 500
+        Max_Call_Depth: Number = 32
+        Max_Tool_Calls: Number = 8
+        Max_Prompt_Tokens: Number = 8192
+        Max_Output_Tokens: Number = 2048
+        Max_Retries: Number = 3
+        Used_Steps: Number = 0
+        Used_Call_Depth: Number = 0
+        Used_Tool_Calls: Number = 0
+        Used_Prompt_Tokens: Number = 0
+        Used_Output_Tokens: Number = 0
+        Used_Retries: Number = 0
+    }
+
+    Function Default_Turn_Budget(Turn_ID: Text = "Turn_0") -> Turn_Budget : Pure {
+        Turn_Budget.New(Turn_ID = Turn_ID)
+    }
+
+    Function Check_Metric(Name: Text, Value: Number, Limit: Number) -> Boolean : Pure {
+        Must Type_Of(Value) == "Number" and Value >= 0 and Value % 1 == 0 Else "Invalid_Budget_Metric"
+        Must Value <= Limit Else Stall(Reason = "Budget_Exceeded", Source = "Host_Broker", Detail = Name)
+        True
+    }
+
+    Relation Turn_Budget.Record_Usage(Delta_Steps: Number = 1, Delta_Prompt: Number = 0,
+        Delta_Output: Number = 0, Delta_Tools: Number = 0, Delta_Retries: Number = 0, Depth: Number = 0) -> Turn_Budget : Write {
+        Check_Metric("Max_Steps", Delta_Steps, Self.Max_Steps - Self.Used_Steps)
+        Check_Metric("Max_Call_Depth", Depth, Self.Max_Call_Depth)
+        Check_Metric("Max_Tool_Calls", Delta_Tools, Self.Max_Tool_Calls - Self.Used_Tool_Calls)
+        Check_Metric("Max_Prompt_Tokens", Delta_Prompt, Self.Max_Prompt_Tokens - Self.Used_Prompt_Tokens)
+        Check_Metric("Max_Output_Tokens", Delta_Output, Self.Max_Output_Tokens - Self.Used_Output_Tokens)
+        Check_Metric("Max_Retries", Delta_Retries, Self.Max_Retries - Self.Used_Retries)
+        Self.Used_Steps = Self.Used_Steps + Delta_Steps
+        Self.Used_Call_Depth = Max(Self.Used_Call_Depth, Depth)
+        Self.Used_Tool_Calls = Self.Used_Tool_Calls + Delta_Tools
+        Self.Used_Prompt_Tokens = Self.Used_Prompt_Tokens + Delta_Prompt
+        Self.Used_Output_Tokens = Self.Used_Output_Tokens + Delta_Output
+        Self.Used_Retries = Self.Used_Retries + Delta_Retries
+        Self
+    }
+}

@@ -1,0 +1,2839 @@
+"""Deterministic Uypocode v6.1 AST evaluator for Uypocessor.
+
+Supports full v6.0 semantics (Dictionaries, Structures, Relations, Functions,
+strict lexical scoping, Snapshots/Diff/Restore, Transaction rollback, effect
+checking, Stall vs. Productive_Stall immunity) plus v6.1 imprecision primitives
+(Approx, Range, Spread, Band, and deferred Sketch with .Crystallize()).
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+from contextlib import contextmanager
+from contextvars import ContextVar
+from itertools import count
+import hashlib
+import json
+import math
+import sys
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+# Support direct execution as `python uypocessor/evaluator.py --selftest`
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from uypocessor.uypo_parser import (
+    ASTNode,
+    ApproxExpr,
+    AssignStmt,
+    AttrAccess,
+    BinaryOp,
+    BindStmt,
+    Block,
+    BoolLit,
+    BreakStmt,
+    CallExpr,
+    DictionaryDecl,
+    FieldDecl,
+    FunctionDecl,
+    IfExpr,
+    ImportStmt,
+    IndexAccess,
+    ListLit,
+    Modifier,
+    MustStmt,
+    NullLit,
+    NumberLit,
+    Param,
+    Program,
+    RangeExpr,
+    RecordLit,
+    RefExpr,
+    RelationDecl,
+    ReturnStmt,
+    SketchDecl,
+    SketchLit,
+    SkipStmt,
+    SpreadExpr,
+    StringLit,
+    StructureDecl,
+    TrailingBlockExpr,
+    TransactionExpr,
+    TryExpr,
+    UnaryOp,
+    UypoParser,
+    VarRef,
+    WhenExpr,
+    WhenPatternAtom,
+    WhileExpr,
+)
+
+
+# ----------------------------------------------------------------------
+# Internal Control-Flow Signals
+# ----------------------------------------------------------------------
+
+
+_id_stream = ContextVar("uypo_id_stream", default=None)
+
+
+@contextmanager
+def stable_ids(seed: str):
+    """Each committed program replays the same allocation sequence, including snapshots."""
+    token = _id_stream.set((uuid.UUID(seed), count()))
+    try:
+        yield
+    finally:
+        _id_stream.reset(token)
+
+
+def _new_id():
+    stream = _id_stream.get()
+    if stream is None:
+        return uuid.uuid4().hex
+    namespace, counter = stream
+    return uuid.uuid5(namespace, str(next(counter))).hex
+
+
+class _ReturnSignal(Exception):
+    def __init__(self, value: Any) -> None:
+        super().__init__()
+        self.value = value
+
+
+class _BreakSignal(Exception):
+    def __init__(self, value: Any = None) -> None:
+        super().__init__()
+        self.value = value
+
+
+class _SkipSignal(Exception):
+    pass
+
+
+class _StallSignal(Exception):
+    def __init__(self, stall: UypoStall) -> None:
+        super().__init__(stall.reason)
+        self.stall = stall
+
+
+# ----------------------------------------------------------------------
+# Epistemic, Imprecision & Runtime Value Types
+# ----------------------------------------------------------------------
+
+
+@dataclass
+class UypoStall:
+    reason: str
+    source: str = "Evaluator"
+    detail: str = ""
+    resume_hint: str = ""
+    record_id: str = field(default_factory=lambda: f"stl-{_new_id()}")
+
+    def to_plain(self) -> dict[str, Any]:
+        return {
+            "__uypo__": "Stall",
+            "record_id": self.record_id,
+            "reason": self.reason,
+            "source": self.source,
+            "detail": self.detail,
+            "resume_hint": self.resume_hint,
+        }
+
+
+@dataclass
+class UypoProductiveStall:
+    reason: str
+    yield_note: str = ""
+    record_id: str = field(default_factory=lambda: f"pstl-{_new_id()}")
+
+    def to_plain(self) -> dict[str, Any]:
+        return {
+            "__uypo__": "Productive_Stall",
+            "record_id": self.record_id,
+            "Reason": self.reason,
+            "Yield": self.yield_note,
+        }
+
+
+@dataclass
+class UypoSemanticProposal:
+    content: Any
+    confidence: float = 0.0
+    rationale: str = ""
+    record_id: str = field(default_factory=lambda: f"prop-{_new_id()}")
+
+    def to_plain(self) -> dict[str, Any]:
+        return {
+            "__uypo__": "Semantic_Proposal",
+            "record_id": self.record_id,
+            "content": to_plain_data(self.content),
+            "confidence": self.confidence,
+            "rationale": self.rationale,
+        }
+
+
+@dataclass(frozen=True)
+class UypoApprox:
+    """v6.1 bounded numeric interval representing `~x`, `a..b`, or `c +- s`."""
+
+    low: float
+    high: float
+    center: float
+    spread: float
+
+    @classmethod
+    def from_range(cls, lo: float, hi: float) -> UypoApprox:
+        if lo > hi:
+            lo, hi = hi, lo
+        center = (lo + hi) / 2.0
+        spread = (hi - lo) / 2.0
+        return cls(low=lo, high=hi, center=center, spread=spread)
+
+    @classmethod
+    def from_spread(cls, center: float, spread: float) -> UypoApprox:
+        s = abs(spread)
+        return cls(low=center - s, high=center + s, center=center, spread=s)
+
+    @classmethod
+    def from_approx(cls, value: float, rel_spread: float = 0.10) -> UypoApprox:
+        s = abs(value) * rel_spread if value != 0 else 0.1
+        return cls.from_spread(value, s)
+
+    def to_plain(self) -> dict[str, Any]:
+        return {
+            "__uypo__": "Approx",
+            "low": self.low,
+            "high": self.high,
+            "center": self.center,
+            "spread": self.spread,
+        }
+
+
+@dataclass(frozen=True)
+class UypoBand:
+    """v6.1 named qualitative gradient: `Band("Dim", Low = 0.1, High = 0.35)`."""
+
+    label: str
+    low: float
+    high: float
+
+    @property
+    def center(self) -> float:
+        return (self.low + self.high) / 2.0
+
+    def to_plain(self) -> dict[str, Any]:
+        return {
+            "__uypo__": "Band",
+            "label": self.label,
+            "low": self.low,
+            "high": self.high,
+        }
+
+
+@dataclass
+class UypoSketch:
+    """v6.1 deferred loose object; missing fields evaluate to Null."""
+
+    name: str
+    fields: dict[str, Any]
+    docstring: str | None = None
+    sketch_id: str = field(default_factory=lambda: f"sk-{_new_id()}")
+
+    def to_plain(self) -> dict[str, Any]:
+        return {
+            "__uypo__": "Sketch",
+            "sketch_id": self.sketch_id,
+            "name": self.name,
+            "fields": {k: to_plain_data(v) for k, v in self.fields.items()},
+        }
+
+
+@dataclass
+class UypoRecord:
+    """Immutable value-semantic named tuple `(A = 1, B = "x")`."""
+
+    fields: dict[str, Any]
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, UypoRecord):
+            return False
+        if set(self.fields.keys()) != set(other.fields.keys()):
+            return False
+        return all(uypo_equals(self.fields[k], other.fields[k]) for k in self.fields)
+
+    def to_plain(self) -> dict[str, Any]:
+        return {k: to_plain_data(v) for k, v in self.fields.items()}
+
+
+@dataclass(frozen=True)
+class UypoReference:
+    target_path: tuple[str, ...]
+
+    @property
+    def path_str(self) -> str:
+        return ".".join(self.target_path)
+
+    def to_plain(self) -> dict[str, Any]:
+        return {"__uypo__": "Reference", "target": self.path_str}
+
+
+@dataclass
+class UypoLogic:
+    block: Block
+    env: Env
+
+    def to_plain(self) -> dict[str, Any]:
+        return {"__uypo__": "Logic", "statements": len(self.block.statements)}
+
+
+@dataclass(frozen=True)
+class UypoSnapshot:
+    snapshot_id: str
+    instance_id: str
+    structure_name: str
+    schema_version: str
+    label: str
+    fields: dict[str, Any]
+    checksum: str
+
+    def to_plain(self) -> dict[str, Any]:
+        return {
+            "__uypo__": "Snapshot",
+            "snapshot_id": self.snapshot_id,
+            "instance_id": self.instance_id,
+            "structure_name": self.structure_name,
+            "schema_version": self.schema_version,
+            "label": self.label,
+            "checksum": self.checksum,
+        }
+
+
+# ----------------------------------------------------------------------
+# Lexical Scopes, Declarations, Modules & Instances
+# ----------------------------------------------------------------------
+
+
+class Env:
+    """Lexically scoped variable environment with snapshot/rollback support."""
+
+    def __init__(self, parent: Env | None = None, *, label: str = "") -> None:
+        self.parent = parent
+        self.label = label
+        self.bindings: dict[str, Any] = {}
+
+    def declare(self, name: str, value: Any) -> None:
+        self.bindings[name] = value
+
+    def lookup(self, name: str) -> tuple[bool, Any]:
+        cur: Env | None = self
+        while cur is not None:
+            if name in cur.bindings:
+                return True, cur.bindings[name]
+            cur = cur.parent
+        return False, None
+
+    def assign(self, name: str, value: Any) -> bool:
+        cur: Env | None = self
+        while cur is not None:
+            if name in cur.bindings:
+                cur.bindings[name] = value
+                return True
+            cur = cur.parent
+        return False
+
+    def snapshot_chain(self) -> list[tuple[Env, dict[str, Any]]]:
+        chain: list[tuple[Env, dict[str, Any]]] = []
+        cur: Env | None = self
+        while cur is not None:
+            chain.append((cur, dict(cur.bindings)))
+            cur = cur.parent
+        return chain
+
+
+@dataclass
+class StructureDef:
+    name: str
+    module_name: str
+    qualified_name: str
+    decl: StructureDecl
+    env: Env
+    schema_version: str = "1.0.0"
+    parent_name: str | None = None
+    extensible: bool = False
+    read_only: bool = False
+    abstract: bool = False
+    mode: str = "Guided"
+    fields: dict[str, FieldDecl] = field(default_factory=dict)
+
+
+@dataclass
+class FunctionDef:
+    name: str
+    module_name: str
+    qualified_name: str
+    decl: FunctionDecl
+    env: Env
+    effects: tuple[str, ...] = ("Pure",)
+    external_caps: tuple[str, ...] = ()
+
+
+@dataclass
+class RelationDef:
+    target_type: str
+    name: str
+    module_name: str
+    decl: RelationDecl
+    env: Env
+    effects: tuple[str, ...] = ("Pure",)
+    external_caps: tuple[str, ...] = ()
+
+
+@dataclass
+class UypoModule:
+    name: str
+    version: str
+    language: str
+    mode: str
+    docstring: str | None
+    depends: tuple[str, ...]
+    requires: tuple[str, ...]
+    exports: tuple[str, ...]
+    boundary: dict[str, Any]
+    env: Env
+    structures: dict[str, StructureDef] = field(default_factory=dict)
+    functions: dict[str, FunctionDef] = field(default_factory=dict)
+    relations: list[RelationDef] = field(default_factory=list)
+
+    def allows_external_access(self, symbol: str) -> bool:
+        return symbol in self.exports
+
+
+@dataclass
+class UypoInstance:
+    instance_id: str
+    struct_def: StructureDef
+    fields: dict[str, Any]
+    created_frame_depth: int = 0
+
+    def checksum(self) -> str:
+        raw = json.dumps(
+            {
+                "structure": self.struct_def.qualified_name,
+                "version": self.struct_def.schema_version,
+                "fields": to_plain_data(self.fields),
+            },
+            sort_keys=True,
+            default=str,
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def to_plain(self, *, _seen: set[str] | None = None) -> dict[str, Any]:
+        seen = set() if _seen is None else set(_seen)
+        if self.instance_id in seen:
+            return {
+                "__uypo__": "InstanceRef",
+                "instance_id": self.instance_id,
+                "structure": self.struct_def.qualified_name,
+            }
+        seen.add(self.instance_id)
+        out = {k: to_plain_data(v, _seen=seen) for k, v in self.fields.items()}
+        out["__uypo__"] = "Instance"
+        out["__structure__"] = self.struct_def.qualified_name
+        out["__instance_id__"] = self.instance_id
+        return out
+
+
+@dataclass(frozen=True)
+class BoundMethod:
+    receiver: Any
+    name: str
+
+
+@dataclass(frozen=True)
+class BuiltinCallable:
+    name: str
+    fn: Callable[[list[Any], dict[str, Any]], Any]
+
+
+# ----------------------------------------------------------------------
+# Host Bridge & Live Workspace State
+# ----------------------------------------------------------------------
+
+
+@dataclass
+class HostBridge:
+    """Allowlisted Host capability boundary (`Host.Emit`, `Host.Invoke_Tool`, etc.)."""
+
+    profile: str = "Local_Microkernel"
+    granted_capabilities: set[str] = field(default_factory=lambda: {"Emit"})
+    tool_handlers: dict[str, Callable[[dict[str, Any]], Any]] = field(default_factory=dict)
+    emit_sink: Callable[[Any], None] | None = None
+    emitted: list[Any] = field(default_factory=list)
+
+    def has_capability(self, cap: str) -> bool:
+        return cap in self.granted_capabilities
+
+
+@dataclass
+class WorkspaceState:
+    """Authoritative Registry + Workspace container inspectable by the Observatory."""
+
+    root_env: Env = field(default_factory=lambda: Env(label="workspace"))
+    modules: dict[str, UypoModule] = field(default_factory=dict)
+    structures: dict[str, StructureDef] = field(default_factory=dict)
+    relations: dict[tuple[str, str], RelationDef] = field(default_factory=dict)
+    instances: dict[str, UypoInstance] = field(default_factory=dict)
+    snapshots: dict[str, UypoSnapshot] = field(default_factory=dict)
+    stalls: list[UypoStall] = field(default_factory=list)
+    productive_stalls: list[UypoProductiveStall] = field(default_factory=list)
+    proposals: list[UypoSemanticProposal] = field(default_factory=list)
+    host: HostBridge = field(default_factory=HostBridge)
+    event_sink: Callable[[str, dict[str, Any]], None] | None = None
+
+    def emit_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        if self.event_sink is not None:
+            self.event_sink(event_type, payload)
+
+    def register_structure(self, sdef: StructureDef) -> None:
+        self.structures[sdef.qualified_name] = sdef
+        if sdef.module_name == "__workspace__":
+            self.structures[sdef.name] = sdef
+
+    def register_relation(self, rdef: RelationDef) -> None:
+        self.relations[(rdef.target_type, rdef.name)] = rdef
+
+    def resolve_structure(self, name: str, module_name: str | None = None) -> StructureDef | None:
+        if module_name:
+            qual = f"{module_name}.{name}"
+            if qual in self.structures:
+                return self.structures[qual]
+        return self.structures.get(name)
+
+    def resolve_relation(self, sdef: StructureDef, rel_name: str) -> RelationDef | None:
+        cur: StructureDef | None = sdef
+        visited: set[str] = set()
+        while cur is not None and cur.qualified_name not in visited:
+            visited.add(cur.qualified_name)
+            hit = self.relations.get((cur.qualified_name, rel_name))
+            if hit is not None:
+                return hit
+            hit_short = self.relations.get((cur.name, rel_name))
+            if hit_short is not None:
+                return hit_short
+            if cur.parent_name:
+                cur = self.resolve_structure(cur.parent_name, cur.module_name)
+            else:
+                cur = None
+        return None
+
+
+# ----------------------------------------------------------------------
+# Value Equality, Serialization & Snapshot Helpers
+# ----------------------------------------------------------------------
+
+
+def _is_number(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def uypo_equals(a: Any, b: Any) -> bool:
+    """Strict Uypocode equality (distinguishes Boolean from Number; identity for Instances)."""
+    if a is b:
+        return True
+    if a is None or b is None:
+        return a is b
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a is b
+    if _is_number(a) and _is_number(b):
+        return a == b
+    if isinstance(a, UypoInstance) or isinstance(b, UypoInstance):
+        return (
+            isinstance(a, UypoInstance)
+            and isinstance(b, UypoInstance)
+            and a.instance_id == b.instance_id
+        )
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(uypo_equals(x, y) for x, y in zip(a, b))
+    if isinstance(a, UypoRecord) and isinstance(b, UypoRecord):
+        return a == b
+    if isinstance(a, UypoReference) and isinstance(b, UypoReference):
+        return a.target_path == b.target_path
+    if isinstance(a, UypoBand) and isinstance(b, UypoBand):
+        return a.label == b.label and a.low == b.low and a.high == b.high
+    if isinstance(a, UypoStall) and isinstance(b, UypoStall):
+        return a.reason == b.reason and a.detail == b.detail and a.source == b.source
+    if isinstance(a, UypoProductiveStall) and isinstance(b, UypoProductiveStall):
+        return a.reason == b.reason and a.yield_note == b.yield_note
+    return type(a) is type(b) and a == b
+
+
+def _snapshot_encode(val: Any, scopes: dict[Env, dict[str, Any]] | None = None) -> Any:
+    """Copy fields, retaining instance handles and transaction-local closure identity."""
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return val
+    if isinstance(val, UypoLogic) and scopes is not None:
+        # A copied closure would read a detached workspace after rollback.
+        # Save captured bindings once, including scopes outside the caller's chain.
+        scope: Env | None = val.env
+        while scope is not None and scope not in scopes:
+            scopes[scope] = dict(scope.bindings)
+            scope = scope.parent
+        return val
+    if isinstance(val, list):
+        return [_snapshot_encode(x, scopes) for x in val]
+    if isinstance(val, UypoRecord):
+        return UypoRecord({k: _snapshot_encode(v, scopes) for k, v in val.fields.items()})
+    if isinstance(val, UypoSketch):
+        return UypoSketch(
+            name=val.name,
+            fields={k: _snapshot_encode(v, scopes) for k, v in val.fields.items()},
+            docstring=val.docstring,
+            sketch_id=val.sketch_id,
+        )
+    if isinstance(val, UypoInstance):
+        return val
+    return copy.deepcopy(val)
+
+
+def to_plain_data(val: Any, *, _seen: set[str] | None = None) -> Any:
+    """Convert any Uypocode runtime value into JSON-friendly Python dicts/lists."""
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return val
+    if isinstance(val, (list, tuple)):
+        return [to_plain_data(x, _seen=_seen) for x in val]
+    if isinstance(val, UypoInstance):
+        return val.to_plain(_seen=_seen)
+    if isinstance(
+        val,
+        (
+            UypoRecord,
+            UypoStall,
+            UypoProductiveStall,
+            UypoSemanticProposal,
+            UypoApprox,
+            UypoBand,
+            UypoSketch,
+            UypoSnapshot,
+            UypoReference,
+            UypoLogic,
+        ),
+    ):
+        return val.to_plain()
+    if isinstance(val, UypoModule):
+        return {"__uypo__": "Module", "name": val.name, "version": val.version}
+    if isinstance(val, StructureDef):
+        return {"__uypo__": "Structure", "name": val.qualified_name}
+    if isinstance(val, FunctionDef):
+        return {"__uypo__": "Function", "name": val.qualified_name}
+    if isinstance(val, RelationDef):
+        return {"__uypo__": "Relation", "name": f"{val.target_type}.{val.name}"}
+    if isinstance(val, BoundMethod):
+        return {"__uypo__": "Method", "name": val.name}
+    if isinstance(val, BuiltinCallable):
+        return {"__uypo__": "Builtin", "name": val.name}
+    if isinstance(val, (WorkspaceState, HostBridge)):
+        return {"__uypo__": type(val).__name__}
+    if isinstance(val, dict):
+        return {str(k): to_plain_data(v, _seen=_seen) for k, v in val.items()}
+    return str(val)
+
+
+# ----------------------------------------------------------------------
+# Uypocode v6.1 Evaluator
+# ----------------------------------------------------------------------
+
+
+class UypoEvaluator:
+    """Deterministic Uypocode v6.1 AST interpreter."""
+
+    def __init__(
+        self,
+        workspace: WorkspaceState | None = None,
+        *,
+        parser: UypoParser | None = None,
+        import_resolver: Callable[[ImportStmt, Env], Any] | None = None,
+        max_steps: int = 50_000,
+    ) -> None:
+        self.workspace = workspace or WorkspaceState()
+        self.parser = parser or UypoParser()
+        self.import_resolver = import_resolver
+        self.max_steps = max_steps
+
+        self._steps: int = 0
+        self._frame_depth: int = 0
+        self._in_transaction: bool = False
+        self._effect_stack: list[tuple[str, int]] = [("Write", 0)]
+        self._current_module_name: str = "__workspace__"
+        self._builtins: dict[str, Any] = self._build_builtins()
+
+    # ------------------------------------------------------------------
+    # Public Entry Points
+    # ------------------------------------------------------------------
+
+    def eval_source(
+        self,
+        source: str,
+        *,
+        mode: str = "Guided",
+        env: Env | None = None,
+        source_name: str = "<eval>",
+    ) -> Any:
+        """Parse and evaluate Uypocode source text; returns value or UypoStall."""
+        parsed = self.parser.parse(source, mode=mode, source_name=source_name)
+        if not parsed.ok or parsed.program is None:
+            ps = parsed.stall
+            stall = UypoStall(
+                reason=ps.reason if ps else "Syntax_Error",
+                source="Parser",
+                detail=ps.detail if ps else "Parse failed",
+                resume_hint=ps.resume_hint if ps else "",
+            )
+            self.workspace.stalls.append(stall)
+            return stall
+        return self.eval_program(parsed.program, env=env)
+
+    def eval_program(
+        self,
+        program: Program,
+        *,
+        env: Env | None = None,
+        module_name: str = "__workspace__",
+        reset_steps: bool = True,
+    ) -> Any:
+        """Execute a parsed Program AST."""
+        if reset_steps:
+            self._steps = 0
+        target_env = env if env is not None else self.workspace.root_env
+        prev_mod = self._current_module_name
+        self._current_module_name = module_name
+        last_val: Any = None
+        active_dict_module: UypoModule | None = None
+        try:
+            for stmt in program.statements:
+                if isinstance(stmt, DictionaryDecl):
+                    active_dict_module = self._eval_dictionary_decl(stmt, target_env)
+                    last_val = active_dict_module
+                    continue
+                if active_dict_module is not None and isinstance(
+                    stmt, (StructureDecl, RelationDecl, FunctionDecl)
+                ):
+                    self._current_module_name = active_dict_module.name
+                    last_val = self._eval_stmt(stmt, active_dict_module.env, attach_module=active_dict_module)
+                    self._current_module_name = module_name
+                    continue
+                last_val = self._eval_stmt(stmt, target_env)
+                if isinstance(last_val, UypoStall) and not isinstance(stmt, (BindStmt, AssignStmt)):
+                    return last_val
+        except _StallSignal as sig:
+            self.workspace.stalls.append(sig.stall)
+            return sig.stall
+        except _ReturnSignal as sig:
+            return sig.value
+        except (_BreakSignal, _SkipSignal):
+            return UypoStall("Invalid_Control_Flow", "Evaluator", "Break and Skip require a loop.")
+        finally:
+            self._current_module_name = prev_mod
+        return last_val
+
+    def call_callable(
+        self,
+        target: Any,
+        pos_args: Sequence[Any] = (),
+        named_args: Mapping[str, Any] | None = None,
+        *,
+        reset_steps: bool = True,
+    ) -> Any:
+        """Invoke a Uypocode FunctionDef, BoundMethod, or Builtin from Python."""
+        if reset_steps:
+            self._steps = 0
+        try:
+            return self._invoke_resolved(
+                target, list(pos_args), dict(named_args or {}), {}, self.workspace.root_env
+            )
+        except _StallSignal as sig:
+            self.workspace.stalls.append(sig.stall)
+            return sig.stall
+
+    # ------------------------------------------------------------------
+    # Built-Ins
+    # ------------------------------------------------------------------
+
+    def _build_builtins(self) -> dict[str, Any]:
+        return {
+            "Stall": BuiltinCallable("Stall", self._builtin_stall),
+            "Productive_Stall": BuiltinCallable("Productive_Stall", self._builtin_productive_stall),
+            "Semantic_Proposal": BuiltinCallable("Semantic_Proposal", self._builtin_semantic_proposal),
+            "Approx": BuiltinCallable("Approx", self._builtin_approx),
+            "Band": BuiltinCallable("Band", self._builtin_band),
+            "Format": BuiltinCallable("Format", self._builtin_format),
+            "Min": BuiltinCallable("Min", self._builtin_min),
+            "Max": BuiltinCallable("Max", self._builtin_max),
+            "Abs": BuiltinCallable("Abs", self._builtin_abs),
+            "Round": BuiltinCallable("Round", self._builtin_round),
+            "Len": BuiltinCallable("Len", self._builtin_len),
+            "Str": BuiltinCallable("Str", self._builtin_str),
+            "Num": BuiltinCallable("Num", self._builtin_num),
+            "Type_Of": BuiltinCallable("Type_Of", self._builtin_type_of),
+            "Host": self.workspace.host,
+            "Workspace": self.workspace,
+        }
+
+    def _builtin_stall(self, pos: list[Any], named: dict[str, Any]) -> UypoStall:
+        reason = str(named.get("Reason", pos[0] if len(pos) > 0 else "Stall"))
+        source = str(named.get("Source", pos[1] if len(pos) > 1 else self._current_module_name))
+        detail = str(named.get("Detail", pos[2] if len(pos) > 2 else ""))
+        hint = str(named.get("Resume_Hint", pos[3] if len(pos) > 3 else ""))
+        stall = UypoStall(reason=reason, source=source, detail=detail, resume_hint=hint)
+        self.workspace.stalls.append(stall)
+        return stall
+
+    def _builtin_productive_stall(self, pos: list[Any], named: dict[str, Any]) -> UypoProductiveStall:
+        reason = str(named.get("Reason", pos[0] if len(pos) > 0 else "Open_Boundary"))
+        yield_note = str(named.get("Yield", pos[1] if len(pos) > 1 else ""))
+        ps = UypoProductiveStall(reason=reason, yield_note=yield_note)
+        self.workspace.productive_stalls.append(ps)
+        return ps
+
+    def _builtin_semantic_proposal(self, pos: list[Any], named: dict[str, Any]) -> UypoSemanticProposal:
+        content = named.get("Content", pos[0] if len(pos) > 0 else None)
+        conf = float(named.get("Confidence", pos[1] if len(pos) > 1 else 0.0))
+        rationale = str(named.get("Rationale", pos[2] if len(pos) > 2 else ""))
+        prop = UypoSemanticProposal(content=content, confidence=conf, rationale=rationale)
+        self.workspace.proposals.append(prop)
+        return prop
+
+    def _builtin_approx(self, pos: list[Any], named: dict[str, Any]) -> UypoApprox:
+        if "Low" in named and "High" in named:
+            return UypoApprox.from_range(float(named["Low"]), float(named["High"]))
+        if "Center" in named and "Spread" in named:
+            return UypoApprox.from_spread(float(named["Center"]), float(named["Spread"]))
+        if len(pos) == 2:
+            return UypoApprox.from_spread(float(pos[0]), float(pos[1]))
+        if len(pos) == 1 and _is_number(pos[0]):
+            return UypoApprox.from_approx(float(pos[0]))
+        raise _StallSignal(
+            UypoStall("Invalid_Approx_Args", "Approx", "Expected (Center, Spread), (Low, High), or Number.")
+        )
+
+    def _builtin_band(self, pos: list[Any], named: dict[str, Any]) -> UypoBand:
+        label = str(named.get("Label", pos[0] if len(pos) > 0 else "Unnamed"))
+        if "Low" in named and "High" in named:
+            lo, hi = float(named["Low"]), float(named["High"])
+        elif len(pos) == 2 and isinstance(pos[1], UypoApprox):
+            lo, hi = pos[1].low, pos[1].high
+        elif len(pos) >= 3:
+            lo, hi = float(pos[1]), float(pos[2])
+        else:
+            raise _StallSignal(
+                UypoStall("Invalid_Band_Args", "Band", "Band requires Label plus Low and High bounds.")
+            )
+        if lo > hi:
+            lo, hi = hi, lo
+        return UypoBand(label=label, low=lo, high=hi)
+
+    def _builtin_format(self, pos: list[Any], named: dict[str, Any]) -> str:
+        if not pos:
+            return ""
+        tpl = str(pos[0])
+        try:
+            return tpl.format(*pos[1:], **named)
+        except Exception:
+            return tpl
+
+    def _builtin_min(self, pos: list[Any], _named: dict[str, Any]) -> Any:
+        if not pos:
+            raise _StallSignal(UypoStall("Invalid_Arguments", "Min", "Min requires at least one value."))
+        return min(pos[0]) if len(pos) == 1 and isinstance(pos[0], list) else min(pos)
+
+    def _builtin_max(self, pos: list[Any], _named: dict[str, Any]) -> Any:
+        if not pos:
+            raise _StallSignal(UypoStall("Invalid_Arguments", "Max", "Max requires at least one value."))
+        return max(pos[0]) if len(pos) == 1 and isinstance(pos[0], list) else max(pos)
+
+    def _builtin_abs(self, pos: list[Any], _named: dict[str, Any]) -> Any:
+        if len(pos) != 1 or not _is_number(pos[0]):
+            raise _StallSignal(UypoStall("Type_Error", "Abs", "Abs requires a Number."))
+        return abs(pos[0])
+
+    def _builtin_round(self, pos: list[Any], _named: dict[str, Any]) -> Any:
+        if not pos or not _is_number(pos[0]):
+            raise _StallSignal(UypoStall("Type_Error", "Round", "Round requires a Number."))
+        digits = int(pos[1]) if len(pos) > 1 else 0
+        return round(pos[0], digits) if digits > 0 else round(pos[0])
+
+    def _builtin_len(self, pos: list[Any], _named: dict[str, Any]) -> int:
+        if len(pos) != 1:
+            raise _StallSignal(UypoStall("Invalid_Arguments", "Len", "Len requires one argument."))
+        v = pos[0]
+        if isinstance(v, (list, str)):
+            return len(v)
+        if isinstance(v, (UypoRecord, UypoSketch)):
+            return len(v.fields)
+        raise _StallSignal(UypoStall("Type_Error", "Len", f"Cannot compute Len of {type(v).__name__}."))
+
+    def _builtin_str(self, pos: list[Any], _named: dict[str, Any]) -> str:
+        return "" if not pos else self._format_text_val(pos[0])
+
+    def _builtin_num(self, pos: list[Any], _named: dict[str, Any]) -> int | float:
+        if not pos:
+            return 0
+        try:
+            s = str(pos[0]).strip()
+            return float(s) if "." in s else int(s)
+        except ValueError as exc:
+            raise _StallSignal(UypoStall("Type_Error", "Num", f"Cannot convert {pos[0]!r} to Number.")) from exc
+
+    def _builtin_type_of(self, pos: list[Any], _named: dict[str, Any]) -> str:
+        return "Null" if not pos else self._value_type_name(pos[0])
+
+    # ------------------------------------------------------------------
+    # Step Accounting & Effect Checks
+    # ------------------------------------------------------------------
+
+    def _tick_step(self) -> None:
+        self._steps += 1
+        if self._steps > self.max_steps:
+            raise _StallSignal(
+                UypoStall(
+                    reason="Step_Budget_Exceeded",
+                    source="Evaluator",
+                    detail=f"Exceeded max execution budget of {self.max_steps} steps.",
+                )
+            )
+
+    def _check_instance_writable(self, inst: UypoInstance, attr: str) -> None:
+        if inst.struct_def.read_only:
+            raise _StallSignal(
+                UypoStall(
+                    reason="Read_Only_Mutation",
+                    source="Evaluator",
+                    detail=f"Cannot mutate '{attr}' on Read_Only structure '{inst.struct_def.qualified_name}'.",
+                )
+            )
+        cur_effect, effect_depth = self._effect_stack[-1]
+        if cur_effect in ("Pure", "Read") and inst.created_frame_depth < effect_depth:
+            raise _StallSignal(
+                UypoStall(
+                    reason="Effect_Violation",
+                    source="Evaluator",
+                    detail=f"Cannot mutate pre-existing '{inst.struct_def.name}.{attr}' inside :{cur_effect} scope.",
+                )
+            )
+
+    def _check_external_allowed(self, capability: str, source: str) -> None:
+        if self._in_transaction:
+            raise _StallSignal(
+                UypoStall(
+                    reason="External_In_Transaction",
+                    source=source,
+                    detail=f"External capability '{capability}' is forbidden inside a Transaction block.",
+                )
+            )
+        if not self.workspace.host.has_capability(capability):
+            raise _StallSignal(
+                UypoStall(
+                    reason="Missing_Capability",
+                    source=source,
+                    detail=f"Host does not grant capability '{capability}'.",
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # Statement & Declaration Evaluation
+    # ------------------------------------------------------------------
+
+    def _eval_stmt(
+        self,
+        node: ASTNode,
+        env: Env,
+        *,
+        attach_module: UypoModule | None = None,
+    ) -> Any:
+        self._tick_step()
+
+        if isinstance(node, ImportStmt):
+            return self._eval_import(node, env)
+        if isinstance(node, DictionaryDecl):
+            return self._eval_dictionary_decl(node, env)
+        if isinstance(node, StructureDecl):
+            return self._eval_structure_decl(node, env, attach_module=attach_module)
+        if isinstance(node, FunctionDecl):
+            return self._eval_function_decl(node, env, attach_module=attach_module)
+        if isinstance(node, RelationDecl):
+            return self._eval_relation_decl(node, env, attach_module=attach_module)
+
+        if isinstance(node, SketchDecl):
+            fields = {k: self._eval_expr(v, env) for k, v in node.fields}
+            sk = UypoSketch(name=node.name, fields=fields, docstring=node.docstring)
+            env.declare(node.name, sk)
+            return sk
+
+        if isinstance(node, BindStmt):
+            val = self._eval_expr(node.value, env)
+            env.declare(node.name, val)
+            return val
+
+        if isinstance(node, AssignStmt):
+            return self._eval_assign(node, env)
+
+        if isinstance(node, MustStmt):
+            cond = self._eval_expr(node.condition, env)
+            self._assert_bool_or_propagate(cond, "Must")
+            if not cond:
+                reason = "Assertion_Failed"
+                detail = ""
+                if node.else_expr is not None:
+                    err_val = self._eval_expr(node.else_expr, env)
+                    if isinstance(err_val, UypoStall):
+                        raise _StallSignal(err_val)
+                    reason = str(err_val)
+                    detail = reason
+                raise _StallSignal(UypoStall(reason=reason, source=self._current_module_name, detail=detail))
+            return True
+
+        if isinstance(node, ReturnStmt):
+            val = self._eval_expr(node.value, env) if node.value is not None else None
+            raise _ReturnSignal(val)
+        if isinstance(node, BreakStmt):
+            val = self._eval_expr(node.value, env) if node.value is not None else None
+            raise _BreakSignal(val)
+        if isinstance(node, SkipStmt):
+            raise _SkipSignal()
+
+        return self._eval_expr(node, env)
+
+    def _eval_import(self, stmt: ImportStmt, env: Env) -> Any:
+        if self.import_resolver is not None:
+            return self.import_resolver(stmt, env)
+
+        mod_name = ".".join(stmt.module_path)
+        mod = self.workspace.modules.get(mod_name)
+        if mod is None:
+            raise _StallSignal(
+                UypoStall("Missing_Module", "Import", f"Module '{mod_name}' is not loaded in Registry.")
+            )
+        if stmt.version is not None and mod.version != stmt.version:
+            raise _StallSignal(
+                UypoStall(
+                    "Version_Mismatch",
+                    "Import",
+                    f"Requested {mod_name}@\"{stmt.version}\", but loaded version is \"{mod.version}\".",
+                )
+            )
+        self._bind_imported_module(stmt, mod, env)
+        return mod
+
+    def _bind_imported_module(self, stmt: ImportStmt, mod: UypoModule, env: Env) -> None:
+        bindings = {}
+        if stmt.selective:
+            for sym in stmt.selective:
+                if not mod.allows_external_access(sym):
+                    raise _StallSignal(
+                        UypoStall("Private_Symbol", "Import", f"Symbol '{sym}' is not exported by '{mod.name}'.")
+                    )
+                found, val = mod.env.lookup(sym)
+                if not found:
+                    raise _StallSignal(
+                        UypoStall("Unknown_Export", "Import", f"Module '{mod.name}' has no symbol '{sym}'.")
+                    )
+                bindings[sym] = val
+        else:
+            bindings[stmt.alias or mod.name] = mod
+        for name, value in bindings.items():
+            if name in self._builtins or (name in env.bindings and env.bindings[name] is not value):
+                raise _StallSignal(UypoStall("Import_Conflict", "Import", f"{name} is already bound."))
+        for name, value in bindings.items():
+            env.declare(name, value)
+
+    def _eval_dictionary_decl(self, decl: DictionaryDecl, enclosing_env: Env) -> UypoModule:
+        mod_env = Env(parent=enclosing_env, label=f"module:{decl.name}")
+        version = "1.0.0"
+        language = "6.1"
+        mode = "Guided"
+        depends: list[str] = []
+        requires: list[str] = []
+        exports: list[str] = []
+        boundary_map: dict[str, Any] = {}
+
+        for attr_name, expr in decl.attrs:
+            if attr_name == "Version" and isinstance(expr, StringLit):
+                version = expr.value
+            elif attr_name == "Language" and isinstance(expr, StringLit):
+                language = expr.value
+            elif attr_name == "Mode":
+                mode = expr.name if isinstance(expr, VarRef) else str(self._eval_expr(expr, mod_env))
+            elif attr_name == "Depends" and isinstance(expr, ListLit):
+                for item in expr.items:
+                    if isinstance(item, StringLit):
+                        depends.append(item.value)
+                    elif isinstance(item, VarRef):
+                        depends.append(f"{item.name}@{item.version}" if item.version else item.name)
+            elif attr_name == "Requires" and isinstance(expr, ListLit):
+                for item in expr.items:
+                    if isinstance(item, StringLit):
+                        requires.append(item.value)
+                    elif isinstance(item, VarRef):
+                        requires.append(item.name)
+            elif attr_name == "Exports" and isinstance(expr, ListLit):
+                for item in expr.items:
+                    if isinstance(item, VarRef):
+                        exports.append(item.name)
+                    elif isinstance(item, StringLit):
+                        exports.append(item.value)
+
+        if decl.boundary is not None:
+            for k, v in decl.boundary.attrs:
+                boundary_map[k] = self._eval_expr(v, mod_env)
+
+        module = UypoModule(
+            name=decl.name,
+            version=version,
+            language=language,
+            mode=mode,
+            docstring=decl.docstring,
+            depends=tuple(depends),
+            requires=tuple(requires),
+            exports=tuple(exports),
+            boundary=boundary_map,
+            env=mod_env,
+        )
+
+        self.workspace.modules[decl.name] = module
+        enclosing_env.declare(decl.name, module)
+
+        prev_mod = self._current_module_name
+        self._current_module_name = decl.name
+        try:
+            for item in decl.items:
+                self._eval_stmt(item, mod_env, attach_module=module)
+        finally:
+            self._current_module_name = prev_mod
+
+        self.workspace.emit_event(
+            "module_registered",
+            {"module": module.name, "version": module.version, "structures": len(module.structures)},
+        )
+        return module
+
+    def _eval_structure_decl(
+        self,
+        decl: StructureDecl,
+        env: Env,
+        *,
+        attach_module: UypoModule | None = None,
+    ) -> StructureDef:
+        mod_name = attach_module.name if attach_module else self._current_module_name
+        qual = f"{mod_name}.{decl.name}" if mod_name != "__workspace__" else decl.name
+        mod_names = {m.name for m in decl.modifiers}
+        mode = "Strict" if "Strict" in mod_names else ("Open" if "Open" in mod_names else "Guided")
+        schema_ver = attach_module.version if attach_module else "1.0.0"
+
+        sdef = StructureDef(
+            name=decl.name,
+            module_name=mod_name,
+            qualified_name=qual,
+            decl=decl,
+            env=env,
+            schema_version=schema_ver,
+            parent_name=decl.parent,
+            extensible="Extensible" in mod_names,
+            read_only="Read_Only" in mod_names,
+            abstract="Abstract" in mod_names,
+            mode=mode,
+            fields={f.name: f for f in decl.fields},
+        )
+        env.declare(decl.name, sdef)
+        self.workspace.register_structure(sdef)
+        if attach_module is not None:
+            attach_module.structures[decl.name] = sdef
+        return sdef
+
+    def _parse_effects(self, modifiers: Sequence[Modifier]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        effects: list[str] = []
+        caps: list[str] = []
+        for m in modifiers:
+            if m.name in ("Pure", "Read", "Write"):
+                effects.append(m.name)
+            elif m.name == "External":
+                effects.append("External")
+                for a in m.args:
+                    if isinstance(a.value, StringLit):
+                        caps.append(a.value.value)
+                    elif isinstance(a.value, VarRef):
+                        caps.append(a.value.name)
+        return (tuple(effects) or ("Pure",)), tuple(caps)
+
+    def _eval_function_decl(
+        self,
+        decl: FunctionDecl,
+        env: Env,
+        *,
+        attach_module: UypoModule | None = None,
+    ) -> FunctionDef:
+        mod_name = attach_module.name if attach_module else self._current_module_name
+        qual = f"{mod_name}.{decl.name}" if mod_name != "__workspace__" else decl.name
+        effects, caps = self._parse_effects(decl.modifiers)
+        fdef = FunctionDef(
+            name=decl.name,
+            module_name=mod_name,
+            qualified_name=qual,
+            decl=decl,
+            env=env,
+            effects=effects,
+            external_caps=caps,
+        )
+        env.declare(decl.name, fdef)
+        if attach_module is not None:
+            attach_module.functions[decl.name] = fdef
+        return fdef
+
+    def _eval_relation_decl(
+        self,
+        decl: RelationDecl,
+        env: Env,
+        *,
+        attach_module: UypoModule | None = None,
+    ) -> RelationDef:
+        mod_name = attach_module.name if attach_module else self._current_module_name
+        if len(decl.target_path) < 2:
+            raise _StallSignal(
+                UypoStall("Invalid_Relation_Path", "Registry", f"Relation path must include Type.Name: {decl.target_path}")
+            )
+        type_part = ".".join(decl.target_path[:-1])
+        rel_name = decl.target_path[-1]
+
+        resolved = self.workspace.resolve_structure(type_part, mod_name if mod_name != "__workspace__" else None)
+        if resolved is not None:
+            target_type = resolved.qualified_name
+        elif "." not in type_part and mod_name != "__workspace__":
+            target_type = f"{mod_name}.{type_part}"
+        else:
+            target_type = type_part
+
+        effects, caps = self._parse_effects(decl.modifiers)
+        rdef = RelationDef(
+            target_type=target_type,
+            name=rel_name,
+            module_name=mod_name,
+            decl=decl,
+            env=env,
+            effects=effects,
+            external_caps=caps,
+        )
+        self.workspace.register_relation(rdef)
+        if attach_module is not None:
+            attach_module.relations.append(rdef)
+        return rdef
+
+    def _eval_assign(self, stmt: AssignStmt, env: Env) -> Any:
+        if isinstance(stmt.target, VarRef) and stmt.target.name == "Contract" and not env.lookup("Contract")[0]:
+            val = self._eval_expr(stmt.value, env)
+            env.declare("Contract", val)
+            return val
+
+        val = self._eval_expr(stmt.value, env)
+
+        if isinstance(stmt.target, VarRef):
+            if not env.assign(stmt.target.name, val):
+                raise _StallSignal(
+                    UypoStall(
+                        "Undefined_Symbol",
+                        "Assign",
+                        f"Cannot rebind undeclared variable '{stmt.target.name}'; use ':=' to declare.",
+                    )
+                )
+            return val
+
+        if isinstance(stmt.target, AttrAccess):
+            obj = self._eval_expr(stmt.target.target, env)
+            attr = stmt.target.attr
+            if isinstance(obj, UypoInstance):
+                self._check_instance_writable(obj, attr)
+                if attr not in obj.fields and not obj.struct_def.extensible:
+                    raise _StallSignal(
+                        UypoStall(
+                            "Unknown_Field",
+                            "Assign",
+                            f"Structure '{obj.struct_def.qualified_name}' has no field '{attr}'.",
+                        )
+                    )
+                field = self._collect_struct_fields(obj.struct_def).get(attr)
+                if field:
+                    self._check_field(attr, field, val)
+                obj.fields[attr] = val
+                return val
+            if isinstance(obj, UypoSketch):
+                obj.fields[attr] = val
+                return val
+            raise _StallSignal(
+                UypoStall("Invalid_Assignment_Target", "Assign", f"Cannot set '{attr}' on {type(obj).__name__}.")
+            )
+
+        if isinstance(stmt.target, IndexAccess):
+            raise _StallSignal(
+                UypoStall("Immutable_List_Mutation", "Assign", "Lists are value-semantic; rebind with updated list.")
+            )
+
+        raise _StallSignal(UypoStall("Invalid_Assignment_Target", "Assign", "Unsupported assignment target."))
+
+    # ------------------------------------------------------------------
+    # Expression Evaluation
+    # ------------------------------------------------------------------
+
+    def _eval_block(self, block: Block, env: Env, *, new_scope: bool = True) -> Any:
+        blk_env = Env(parent=env, label="block") if new_scope else env
+        last: Any = None
+        for stmt in block.statements:
+            last = self._eval_stmt(stmt, blk_env)
+            if isinstance(last, UypoStall) and not isinstance(stmt, (BindStmt, AssignStmt)):
+                return last
+        return last
+
+    def _assert_bool_or_propagate(self, val: Any, context: str) -> None:
+        if isinstance(val, UypoStall):
+            raise _StallSignal(val)
+        if isinstance(val, UypoProductiveStall):
+            raise _ReturnSignal(val)
+        if not isinstance(val, bool):
+            raise _StallSignal(
+                UypoStall(
+                    "Non_Boolean_Condition",
+                    context,
+                    f"{context} requires a strict Boolean; got {self._value_type_name(val)}.",
+                )
+            )
+
+    def _eval_expr(self, node: ASTNode, env: Env) -> Any:
+        self._tick_step()
+
+        if isinstance(node, NumberLit):
+            return node.value
+        if isinstance(node, StringLit):
+            return node.value
+        if isinstance(node, BoolLit):
+            return node.value
+        if isinstance(node, NullLit):
+            return None
+
+        if isinstance(node, VarRef):
+            found, val = env.lookup(node.name)
+            if found:
+                return val
+            if node.name in self._builtins:
+                return self._builtins[node.name]
+            raise _StallSignal(
+                UypoStall("Undefined_Symbol", self._current_module_name, f"Symbol '{node.name}' is not defined.")
+            )
+
+        if isinstance(node, ListLit):
+            return [self._eval_expr(item, env) for item in node.items]
+        if isinstance(node, RecordLit):
+            return UypoRecord({k: self._eval_expr(v, env) for k, v in node.fields})
+        if isinstance(node, Block):
+            return UypoLogic(block=node, env=env)
+        if isinstance(node, RefExpr):
+            return UypoReference(target_path=node.target_path)
+
+        # --- v6.1 Imprecision Expressions ---
+        if isinstance(node, ApproxExpr):
+            val = self._eval_expr(node.value, env)
+            if isinstance(val, UypoApprox):
+                return val
+            if _is_number(val):
+                return UypoApprox.from_approx(float(val))
+            raise _StallSignal(UypoStall("Type_Error", "Approx", f"'~' requires a Number."))
+
+        if isinstance(node, RangeExpr):
+            lo = self._eval_expr(node.low, env)
+            hi = self._eval_expr(node.high, env)
+            if not (_is_number(lo) and _is_number(hi)):
+                raise _StallSignal(UypoStall("Type_Error", "Range", "'..' requires two Numbers."))
+            return UypoApprox.from_range(float(lo), float(hi))
+
+        if isinstance(node, SpreadExpr):
+            center = self._eval_expr(node.center, env)
+            spread = self._eval_expr(node.spread, env)
+            if not (_is_number(center) and _is_number(spread)):
+                raise _StallSignal(UypoStall("Type_Error", "Spread", "'+-' requires two Numbers."))
+            return UypoApprox.from_spread(float(center), float(spread))
+
+        if isinstance(node, SketchLit):
+            fields = {k: self._eval_expr(v, env) for k, v in node.fields}
+            return UypoSketch(name="Anonymous_Sketch", fields=fields)
+
+        # --- Control Flow ---
+        if isinstance(node, IfExpr):
+            for cond_node, blk in node.branches:
+                cond = self._eval_expr(cond_node, env)
+                if isinstance(cond, UypoProductiveStall):
+                    return cond
+                self._assert_bool_or_propagate(cond, "If")
+                if cond:
+                    return self._eval_block(blk, env, new_scope=True)
+            if node.else_block is not None:
+                return self._eval_block(node.else_block, env, new_scope=True)
+            return None
+
+        if isinstance(node, WhenExpr):
+            subj = self._eval_expr(node.subject, env)
+            for arm in node.arms:
+                if arm.is_else:
+                    return self._eval_expr(arm.body, env)
+                if self._match_when_patterns(subj, arm.patterns, env):
+                    return self._eval_expr(arm.body, env)
+            return None
+
+        if isinstance(node, WhileExpr):
+            last: Any = None
+            while True:
+                cond = self._eval_expr(node.condition, env)
+                if isinstance(cond, UypoProductiveStall):
+                    return cond
+                self._assert_bool_or_propagate(cond, "While")
+                if not cond:
+                    break
+                try:
+                    last = self._eval_block(node.body, env, new_scope=True)
+                except _SkipSignal:
+                    continue
+                except _BreakSignal as brk:
+                    return brk.value
+            return last
+
+        if isinstance(node, TryExpr):
+            try:
+                res = self._eval_block(node.try_block, env, new_scope=True)
+                if isinstance(res, UypoStall):
+                    raise _StallSignal(res)
+                return res
+            except _StallSignal as sig:
+                catch_env = Env(parent=env, label="on_stall")
+                catch_env.declare("It", sig.stall)
+                if node.catch_var:
+                    catch_env.declare(node.catch_var, sig.stall)
+                return self._eval_block(node.on_stall_block, catch_env, new_scope=False)
+
+        if isinstance(node, TransactionExpr):
+            return self._eval_transaction(node, env)
+
+        # --- Operators ---
+        if isinstance(node, UnaryOp):
+            operand = self._eval_expr(node.operand, env)
+            if node.op == "not":
+                if isinstance(operand, UypoProductiveStall):
+                    return operand
+                self._assert_bool_or_propagate(operand, "not")
+                return not operand
+            if node.op == "-":
+                if _is_number(operand):
+                    return -operand
+                if isinstance(operand, UypoApprox):
+                    return UypoApprox.from_range(-operand.high, -operand.low)
+                raise _StallSignal(UypoStall("Type_Error", "Negation", f"Cannot negate {self._value_type_name(operand)}."))
+
+        if isinstance(node, BinaryOp):
+            return self._eval_binary(node, env)
+
+        # --- Access, Indexing, Calls & Trailing Blocks ---
+        if isinstance(node, AttrAccess):
+            return self._eval_attr(self._eval_expr(node.target, env), node.attr)
+        if isinstance(node, IndexAccess):
+            return self._eval_index(self._eval_expr(node.target, env), self._eval_expr(node.index, env))
+        if isinstance(node, CallExpr):
+            return self._eval_call(node, env)
+        if isinstance(node, TrailingBlockExpr):
+            return self._eval_trailing_block(node, env)
+
+        raise _StallSignal(
+            UypoStall("Unsupported_AST_Node", "Evaluator", f"Cannot evaluate AST node {type(node).__name__}.")
+        )
+
+    def _match_when_patterns(self, subj: Any, patterns: Sequence[WhenPatternAtom], env: Env) -> bool:
+        for atom in patterns:
+            if atom.kind == "string" and isinstance(subj, str) and subj == atom.value:
+                return True
+            if atom.kind == "number" and _is_number(subj) and subj == atom.value:
+                return True
+            if atom.kind == "range" and _is_number(subj):
+                lo, hi = atom.value
+                if lo <= subj <= hi:
+                    return True
+            if atom.kind == "bool" and isinstance(subj, bool) and subj is atom.value:
+                return True
+            if atom.kind == "null" and subj is None:
+                return True
+            if atom.kind == "ident":
+                if atom.value == "_":
+                    return True
+                found, bound = env.lookup(str(atom.value))
+                if found and uypo_equals(subj, bound):
+                    return True
+        return False
+
+    def _eval_transaction(self, node: TransactionExpr, env: Env) -> Any:
+        env_snapshot = dict(env.snapshot_chain())
+        inst_snapshot = {
+            inst_id: {k: _snapshot_encode(v, env_snapshot) for k, v in inst.fields.items()}
+            for inst_id, inst in self.workspace.instances.items()
+        }
+        existing_ids = set(self.workspace.instances)
+        snapshots = self.workspace.snapshots.copy()
+        proposal_count = len(self.workspace.proposals)
+        open_count = len(self.workspace.productive_stalls)
+
+        prev_tx = self._in_transaction
+        self._in_transaction = True
+
+        def _rollback() -> None:
+            self.workspace.snapshots = snapshots
+            del self.workspace.proposals[proposal_count:]
+            del self.workspace.productive_stalls[open_count:]
+            for inst_id in list(self.workspace.instances.keys()):
+                if inst_id not in existing_ids:
+                    del self.workspace.instances[inst_id]
+            for inst_id, fields in inst_snapshot.items():
+                if inst_id in self.workspace.instances:
+                    self.workspace.instances[inst_id].fields = fields
+            for scope, saved_bindings in env_snapshot.items():
+                scope.bindings = saved_bindings
+
+        try:
+            res = self._eval_block(node.body, env, new_scope=True)
+            if isinstance(res, UypoStall):
+                _rollback()
+                return res
+            return res
+        except _StallSignal as sig:
+            _rollback()
+            self.workspace.stalls.append(sig.stall)
+            return sig.stall
+        except _ReturnSignal as ret:
+            if isinstance(ret.value, UypoStall):
+                _rollback()
+            raise
+        finally:
+            self._in_transaction = prev_tx
+
+    def _eval_binary(self, node: BinaryOp, env: Env) -> Any:
+        if node.op == "and":
+            left = self._eval_expr(node.left, env)
+            if isinstance(left, UypoProductiveStall):
+                return left
+            self._assert_bool_or_propagate(left, "and")
+            if not left:
+                return False
+            right = self._eval_expr(node.right, env)
+            if isinstance(right, UypoProductiveStall):
+                return right
+            self._assert_bool_or_propagate(right, "and")
+            return right
+
+        if node.op == "or":
+            left = self._eval_expr(node.left, env)
+            if isinstance(left, UypoProductiveStall):
+                return left
+            self._assert_bool_or_propagate(left, "or")
+            if left:
+                return True
+            right = self._eval_expr(node.right, env)
+            if isinstance(right, UypoProductiveStall):
+                return right
+            self._assert_bool_or_propagate(right, "or")
+            return right
+
+        left = self._eval_expr(node.left, env)
+        right = self._eval_expr(node.right, env)
+
+        if isinstance(left, UypoStall):
+            raise _StallSignal(left)
+        if isinstance(right, UypoStall):
+            raise _StallSignal(right)
+
+        if isinstance(left, UypoApprox) or isinstance(right, UypoApprox):
+            if (_is_number(left) or isinstance(left, UypoApprox)) and (
+                _is_number(right) or isinstance(right, UypoApprox)
+            ):
+                return self._eval_approx_binary(node.op, left, right)
+
+        op = node.op
+        if op == "==":
+            return uypo_equals(left, right)
+        if op == "!=":
+            return not uypo_equals(left, right)
+
+        if op == "+":
+            if isinstance(left, str) or isinstance(right, str):
+                return self._format_text_val(left) + self._format_text_val(right)
+            if _is_number(left) and _is_number(right):
+                return left + right
+            if isinstance(left, list) and isinstance(right, list):
+                return [*left, *right]
+            raise _StallSignal(
+                UypoStall("Type_Error", "+", f"Cannot add {self._value_type_name(left)} and {self._value_type_name(right)}.")
+            )
+
+        if op in ("-", "*", "/", "%"):
+            if not (_is_number(left) and _is_number(right)):
+                raise _StallSignal(UypoStall("Type_Error", op, f"Operator '{op}' requires two Numbers."))
+            if op == "-":
+                return left - right
+            if op == "*":
+                return left * right
+            if op == "/":
+                if right == 0:
+                    raise _StallSignal(UypoStall("Division_By_Zero", "Processor", "Cannot divide by zero."))
+                return left / right
+            if op == "%":
+                if right == 0:
+                    raise _StallSignal(UypoStall("Division_By_Zero", "Processor", "Cannot modulo by zero."))
+                return left % right
+
+        if op in ("<", "<=", ">", ">="):
+            if (_is_number(left) and _is_number(right)) or (isinstance(left, str) and isinstance(right, str)):
+                if op == "<":
+                    return left < right
+                if op == "<=":
+                    return left <= right
+                if op == ">":
+                    return left > right
+                if op == ">=":
+                    return left >= right
+            raise _StallSignal(
+                UypoStall("Type_Error", op, f"Cannot compare {self._value_type_name(left)} and {self._value_type_name(right)}.")
+            )
+
+        raise _StallSignal(UypoStall("Unsupported_Operator", "Evaluator", f"Unknown operator '{op}'."))
+
+    def _eval_approx_binary(self, op: str, left: Any, right: Any) -> Any:
+        a = left if isinstance(left, UypoApprox) else UypoApprox.from_range(float(left), float(left))
+        b = right if isinstance(right, UypoApprox) else UypoApprox.from_range(float(right), float(right))
+
+        if op == "+":
+            return UypoApprox.from_range(a.low + b.low, a.high + b.high)
+        if op == "-":
+            return UypoApprox.from_range(a.low - b.high, a.high - b.low)
+        if op == "*":
+            prods = (a.low * b.low, a.low * b.high, a.high * b.low, a.high * b.high)
+            return UypoApprox.from_range(min(prods), max(prods))
+        if op == "/":
+            if b.low <= 0.0 <= b.high:
+                raise _StallSignal(UypoStall("Division_By_Zero", "Approx", "Divisor interval spans zero."))
+            quots = (a.low / b.low, a.low / b.high, a.high / b.low, a.high / b.high)
+            return UypoApprox.from_range(min(quots), max(quots))
+
+        if op == "<":
+            if a.high < b.low:
+                return True
+            if a.low >= b.high:
+                return False
+        elif op == "<=":
+            if a.high <= b.low:
+                return True
+            if a.low > b.high:
+                return False
+        elif op == ">":
+            if a.low > b.high:
+                return True
+            if a.high <= b.low:
+                return False
+        elif op == ">=":
+            if a.low >= b.high:
+                return True
+            if a.high < b.low:
+                return False
+        elif op == "==":
+            if a.high < b.low or b.high < a.low:
+                return False
+            if a.low == a.high == b.low == b.high:
+                return True
+        elif op == "!=":
+            if a.high < b.low or b.high < a.low:
+                return True
+            if a.low == a.high == b.low == b.high:
+                return False
+
+        ps = UypoProductiveStall(
+            reason="Uncertain_Comparison",
+            yield_note=f"Overlapping intervals [{a.low}..{a.high}] {op} [{b.low}..{b.high}] cannot collapse to a fake Boolean.",
+        )
+        self.workspace.productive_stalls.append(ps)
+        return ps
+
+    # ------------------------------------------------------------------
+    # Attribute Access & Indexing
+    # ------------------------------------------------------------------
+
+    def _eval_attr(self, target: Any, attr: str) -> Any:
+        if attr == "Is":
+            return BoundMethod(target, "Is")
+
+        if isinstance(target, UypoModule):
+            if not target.allows_external_access(attr):
+                raise _StallSignal(
+                    UypoStall("Private_Symbol", target.name, f"Symbol '{attr}' is not exported by '{target.name}'.")
+                )
+            found, val = target.env.lookup(attr)
+            if found:
+                return val
+            raise _StallSignal(UypoStall("Unknown_Symbol", target.name, f"Module '{target.name}' has no member '{attr}'."))
+
+        if isinstance(target, StructureDef):
+            if attr == "New":
+                return BoundMethod(target, "New")
+            raise _StallSignal(
+                UypoStall("Unknown_Member", target.qualified_name, f"Structure has no static member '{attr}'.")
+            )
+
+        if isinstance(target, UypoInstance):
+            if attr in target.fields:
+                return target.fields[attr]
+            if attr == "Instance_ID":
+                return target.instance_id
+            if self.workspace.resolve_relation(target.struct_def, attr) is not None:
+                return BoundMethod(target, attr)
+            if attr in ("Snapshot", "Diff", "Restore", "Inspect", "To_Record", "With"):
+                return BoundMethod(target, attr)
+            raise _StallSignal(
+                UypoStall(
+                    "Missing_Field",
+                    target.struct_def.qualified_name,
+                    f"Instance of '{target.struct_def.qualified_name}' has no field or relation '{attr}'.",
+                )
+            )
+
+        if isinstance(target, UypoRecord):
+            if attr in target.fields:
+                return target.fields[attr]
+            if attr in ("Has", "Get", "Keys", "Values", "Entries", "Set", "Merge", "Length"):
+                return BoundMethod(target, attr)
+            raise _StallSignal(UypoStall("Missing_Field", "Record", f"Record has no key '{attr}'."))
+
+        if isinstance(target, UypoSketch):
+            if attr in ("Has", "Fields", "Inspect", "Crystallize"):
+                return BoundMethod(target, attr)
+            return target.fields.get(attr, None)
+
+        if isinstance(target, UypoApprox):
+            if attr in ("Low", "High", "Center", "Spread"):
+                return getattr(target, attr.lower())
+            if attr in ("Contains", "Overlaps", "Width", "Midpoint"):
+                return BoundMethod(target, attr)
+
+        if isinstance(target, UypoBand):
+            if attr in ("Label", "Low", "High", "Center"):
+                return getattr(target, attr.lower())
+            if attr in ("Contains", "Overlaps", "Above", "Below"):
+                return BoundMethod(target, attr)
+
+        if isinstance(target, UypoStall):
+            mapping = {
+                "Reason": target.reason,
+                "Source": target.source,
+                "Detail": target.detail,
+                "Resume_Hint": target.resume_hint,
+                "Record_ID": target.record_id,
+            }
+            if attr in mapping:
+                return mapping[attr]
+            if attr == "Inspect":
+                return BoundMethod(target, "Inspect")
+
+        if isinstance(target, UypoProductiveStall):
+            if attr == "Reason":
+                return target.reason
+            if attr == "Yield":
+                return target.yield_note
+            if attr == "Record_ID":
+                return target.record_id
+            if attr == "Inspect":
+                return BoundMethod(target, "Inspect")
+
+        if isinstance(target, UypoSnapshot):
+            mapping = {
+                "Snapshot_ID": target.snapshot_id,
+                "Instance_ID": target.instance_id,
+                "Structure_Name": target.structure_name,
+                "Schema_Version": target.schema_version,
+                "Label": target.label,
+                "Checksum": target.checksum,
+            }
+            if attr in mapping:
+                return mapping[attr]
+
+        if isinstance(target, HostBridge):
+            if attr == "Profile":
+                return target.profile
+            if attr in ("Emit", "Invoke_Tool", "Has_Capability", "Now"):
+                return BoundMethod(target, attr)
+
+        if isinstance(target, WorkspaceState):
+            if attr in ("Stalls", "Productive_Stalls", "Bindings", "Instances"):
+                return BoundMethod(target, attr)
+
+        if isinstance(target, UypoLogic) and attr == "Run":
+            return BoundMethod(target, "Run")
+
+        if isinstance(target, (str, list)) or _is_number(target):
+            return BoundMethod(target, attr)
+
+        raise _StallSignal(
+            UypoStall("Attribute_Error", "Evaluator", f"Cannot access '.{attr}' on {self._value_type_name(target)}.")
+        )
+
+    def _eval_index(self, target: Any, idx: Any) -> Any:
+        if isinstance(target, list):
+            if not _is_number(idx) or int(idx) != idx:
+                raise _StallSignal(UypoStall("Type_Error", "Index", "List index must be an integer Number."))
+            i = int(idx)
+            if i < 0 or i >= len(target):
+                raise _StallSignal(UypoStall("Index_Out_Of_Bounds", "Index", f"Index {i} out of range (len={len(target)})."))
+            return target[i]
+        if isinstance(target, str):
+            i = int(idx)
+            if i < 0 or i >= len(target):
+                raise _StallSignal(UypoStall("Index_Out_Of_Bounds", "Index", f"String index {i} out of range."))
+            return target[i]
+        if isinstance(target, UypoRecord):
+            key = str(idx)
+            if key not in target.fields:
+                raise _StallSignal(UypoStall("Missing_Field", "Index", f"Record has no key '{key}'."))
+            return target.fields[key]
+        raise _StallSignal(UypoStall("Type_Error", "Index", f"Cannot index {self._value_type_name(target)}."))
+
+    # ------------------------------------------------------------------
+    # Trailing Blocks (`.Each`, `.Map`, `.Filter`, `.Times`, `.With`)
+    # ------------------------------------------------------------------
+
+    def _eval_trailing_block(self, node: TrailingBlockExpr, env: Env) -> Any:
+        method_name: str | None = None
+        recv_node: ASTNode | None = None
+        binder_name: str | None = None
+
+        if isinstance(node.target, CallExpr) and isinstance(node.target.callee, AttrAccess):
+            recv_node = node.target.callee.target
+            method_name = node.target.callee.attr
+            if (
+                len(node.target.args) == 1
+                and node.target.args[0].kind == "pos"
+                and isinstance(node.target.args[0].value, VarRef)
+            ):
+                binder_name = node.target.args[0].value.name
+        elif isinstance(node.target, AttrAccess):
+            recv_node = node.target.target
+            method_name = node.target.attr
+
+        if recv_node is not None and method_name in ("Each", "Map", "Filter", "Find", "Any", "All", "Times", "With"):
+            recv = self._eval_expr(recv_node, env)
+
+            if method_name == "With":
+                child = Env(parent=env, label="with")
+                child.declare("It", recv)
+                if binder_name:
+                    child.declare(binder_name, recv)
+                return self._eval_block(node.body, child, new_scope=False)
+
+            if method_name == "Times":
+                if not _is_number(recv):
+                    raise _StallSignal(UypoStall("Type_Error", "Times", "'.Times' requires a Number receiver."))
+                last: Any = None
+                for idx in range(max(0, int(recv))):
+                    child = Env(parent=env, label="times")
+                    child.declare("Index", idx)
+                    if binder_name:
+                        child.declare(binder_name, idx)
+                    try:
+                        last = self._eval_block(node.body, child, new_scope=False)
+                    except _SkipSignal:
+                        continue
+                    except _BreakSignal as brk:
+                        return brk.value
+                return last
+
+            if not isinstance(recv, list):
+                raise _StallSignal(UypoStall("Type_Error", method_name, f"'.{method_name}' requires a List receiver."))
+
+            if method_name == "Each":
+                last = None
+                for idx, elem in enumerate(recv):
+                    child = Env(parent=env, label="each")
+                    child.declare("Item", elem)
+                    child.declare("Index", idx)
+                    if binder_name:
+                        child.declare(binder_name, elem)
+                    try:
+                        last = self._eval_block(node.body, child, new_scope=False)
+                    except _SkipSignal:
+                        continue
+                    except _BreakSignal as brk:
+                        return brk.value
+                return last
+
+            if method_name == "Map":
+                out: list[Any] = []
+                for idx, elem in enumerate(recv):
+                    child = Env(parent=env, label="map")
+                    child.declare("Item", elem)
+                    child.declare("Index", idx)
+                    if binder_name:
+                        child.declare(binder_name, elem)
+                    out.append(self._eval_block(node.body, child, new_scope=False))
+                return out
+
+            if method_name == "Filter":
+                out = []
+                for idx, elem in enumerate(recv):
+                    child = Env(parent=env, label="filter")
+                    child.declare("Item", elem)
+                    child.declare("Index", idx)
+                    if binder_name:
+                        child.declare(binder_name, elem)
+                    keep = self._eval_block(node.body, child, new_scope=False)
+                    self._assert_bool_or_propagate(keep, "Filter")
+                    if keep:
+                        out.append(elem)
+                return out
+
+            if method_name == "Find":
+                for idx, elem in enumerate(recv):
+                    child = Env(parent=env, label="find")
+                    child.declare("Item", elem)
+                    child.declare("Index", idx)
+                    if binder_name:
+                        child.declare(binder_name, elem)
+                    hit = self._eval_block(node.body, child, new_scope=False)
+                    self._assert_bool_or_propagate(hit, "Find")
+                    if hit:
+                        return elem
+                return None
+
+            if method_name in ("Any", "All"):
+                for idx, elem in enumerate(recv):
+                    child = Env(parent=env, label=method_name.lower())
+                    child.declare("Item", elem)
+                    child.declare("Index", idx)
+                    if binder_name:
+                        child.declare(binder_name, elem)
+                    hit = self._eval_block(node.body, child, new_scope=False)
+                    self._assert_bool_or_propagate(hit, method_name)
+                    if method_name == "Any" and hit:
+                        return True
+                    if method_name == "All" and not hit:
+                        return False
+                return method_name == "All"
+
+        callee = self._eval_expr(node.target, env)
+        return self._invoke_resolved(callee, [UypoLogic(node.body, env)], {}, {}, env)
+
+    # ------------------------------------------------------------------
+    # Calls, Instantiation & Built-In Method Dispatch
+    # ------------------------------------------------------------------
+
+    def _eval_call(self, node: CallExpr, env: Env) -> Any:
+        callee = self._eval_expr(node.callee, env)
+        pos: list[Any] = []
+        named: dict[str, Any] = {}
+        lambdas: dict[str, ASTNode] = {}
+        for arg in node.args:
+            if arg.kind == "pos":
+                pos.append(self._eval_expr(arg.value, env))
+            elif arg.kind == "named" and arg.name is not None:
+                if arg.name in named:
+                    raise _StallSignal(UypoStall("Duplicate_Argument", "Call", arg.name))
+                named[arg.name] = self._eval_expr(arg.value, env)
+            elif arg.kind == "lambda" and arg.name is not None:
+                lambdas[arg.name] = arg.value
+        return self._invoke_resolved(callee, pos, named, lambdas, env)
+
+    def _invoke_resolved(
+        self,
+        callee: Any,
+        pos: list[Any],
+        named: dict[str, Any],
+        lambdas: dict[str, ASTNode],
+        call_env: Env,
+    ) -> Any:
+        if isinstance(callee, BuiltinCallable):
+            return callee.fn(pos, named)
+        if isinstance(callee, FunctionDef):
+            return self._call_function_def(callee, pos, named)
+        if isinstance(callee, BoundMethod):
+            return self._call_bound_method(callee, pos, named, lambdas, call_env)
+        raise _StallSignal(
+            UypoStall("Not_Callable", "Evaluator", f"Value of type {self._value_type_name(callee)} is not callable.")
+        )
+
+    def _bind_params(
+        self,
+        params: Sequence[Param],
+        pos: list[Any],
+        named: dict[str, Any],
+        default_env: Env,
+        call_env: Env,
+        callable_name: str,
+    ) -> None:
+        if len(pos) > len(params):
+            raise _StallSignal(
+                UypoStall("Too_Many_Arguments", callable_name, f"Expected at most {len(params)} args; got {len(pos)}.")
+            )
+        bound: set[str] = set()
+        for idx, val in enumerate(pos):
+            call_env.declare(params[idx].name, val)
+            bound.add(params[idx].name)
+
+        param_map = {p.name: p for p in params}
+        for k, val in named.items():
+            if k in bound:
+                raise _StallSignal(UypoStall("Duplicate_Argument", callable_name, k))
+            if k not in param_map:
+                raise _StallSignal(UypoStall("Unexpected_Argument", callable_name, f"Unknown parameter '{k}'."))
+            call_env.declare(k, val)
+            bound.add(k)
+
+        for p in params:
+            if p.name in bound:
+                continue
+            if p.default is not None:
+                call_env.declare(p.name, self._eval_expr(p.default, default_env))
+            elif p.type_expr is not None and any(opt.nullable for opt in p.type_expr.options):
+                call_env.declare(p.name, None)
+            else:
+                raise _StallSignal(UypoStall("Missing_Argument", callable_name, f"Missing required parameter '{p.name}'."))
+
+    def _push_effect_frame(self, effects: Sequence[str], external_caps: Sequence[str], source: str) -> None:
+        for cap in external_caps:
+            self._check_external_allowed(cap, source)
+        self._frame_depth += 1
+        eff_mode = "Write" if "Write" in effects else ("Read" if "Read" in effects else "Pure")
+        self._effect_stack.append((eff_mode, self._frame_depth))
+
+    def _pop_effect_frame(self) -> None:
+        self._effect_stack.pop()
+        self._frame_depth -= 1
+
+    def _call_function_def(self, fdef: FunctionDef, pos: list[Any], named: dict[str, Any]) -> Any:
+        self._push_effect_frame(fdef.effects, fdef.external_caps, fdef.qualified_name)
+        call_env = Env(parent=fdef.env, label=f"fn:{fdef.qualified_name}")
+        prev_mod = self._current_module_name
+        self._current_module_name = fdef.module_name
+        try:
+            self._bind_params(fdef.decl.params, pos, named, fdef.env, call_env, fdef.qualified_name)
+            return self._eval_block(fdef.decl.body, call_env, new_scope=False)
+        except _ReturnSignal as sig:
+            return sig.value
+        finally:
+            self._current_module_name = prev_mod
+            self._pop_effect_frame()
+
+    def _call_relation_def(
+        self,
+        rdef: RelationDef,
+        receiver: Any,
+        pos: list[Any],
+        named: dict[str, Any],
+    ) -> Any:
+        qual = f"{rdef.target_type}.{rdef.name}"
+        self._push_effect_frame(rdef.effects, rdef.external_caps, qual)
+        call_env = Env(parent=rdef.env, label=f"rel:{qual}")
+        call_env.declare("Self", receiver)
+        prev_mod = self._current_module_name
+        self._current_module_name = rdef.module_name
+        try:
+            self._bind_params(rdef.decl.params, pos, named, rdef.env, call_env, qual)
+            return self._eval_block(rdef.decl.body, call_env, new_scope=False)
+        except _ReturnSignal as sig:
+            return sig.value
+        finally:
+            self._current_module_name = prev_mod
+            self._pop_effect_frame()
+
+    def _collect_struct_fields(self, sdef: StructureDef) -> dict[str, FieldDecl]:
+        chain: list[StructureDef] = []
+        cur: StructureDef | None = sdef
+        seen: set[str] = set()
+        while cur is not None and cur.qualified_name not in seen:
+            seen.add(cur.qualified_name)
+            chain.append(cur)
+            cur = self.workspace.resolve_structure(cur.parent_name, cur.module_name) if cur.parent_name else None
+        merged: dict[str, FieldDecl] = {}
+        for item in reversed(chain):
+            merged.update(item.fields)
+        return merged
+
+    def _check_field(self, name, field, value):
+        # Keep domain-level validation in the dictionary. Guard closed primitive
+        # fields so a direct assignment cannot invalidate an inventory or budget.
+        primitives = {"Number", "Text", "Boolean", "List", "Record", "Logic", "Snapshot"}
+        for option in field.type_expr.options:
+            if option.name not in primitives or (value is None and option.nullable):
+                return
+            if self._check_is_type(value, option.name):
+                return
+        raise _StallSignal(UypoStall("Type_Mismatch", name, f"Invalid value for field {name}."))
+
+    def instantiate(
+        self,
+        sdef: StructureDef,
+        pos: Sequence[Any] = (),
+        named: Mapping[str, Any] | None = None,
+    ) -> UypoInstance:
+        if sdef.abstract:
+            raise _StallSignal(
+                UypoStall("Abstract_Instantiation", sdef.qualified_name, f"Cannot instantiate Abstract '{sdef.qualified_name}'.")
+            )
+        field_decls = self._collect_struct_fields(sdef)
+        ordered_names = list(field_decls.keys())
+        provided: dict[str, Any] = {}
+
+        if len(pos) > len(ordered_names):
+            raise _StallSignal(
+                UypoStall("Too_Many_Arguments", sdef.qualified_name, f"Too many positional fields for '{sdef.qualified_name}'.")
+            )
+        for idx, val in enumerate(pos):
+            provided[ordered_names[idx]] = val
+
+        for k, val in (named or {}).items():
+            if k in provided:
+                raise _StallSignal(UypoStall("Duplicate_Argument", sdef.qualified_name, k))
+            if k not in field_decls and not sdef.extensible:
+                raise _StallSignal(
+                    UypoStall("Unknown_Field", sdef.qualified_name, f"Structure '{sdef.qualified_name}' has no field '{k}'.")
+                )
+            provided[k] = val
+
+        values: dict[str, Any] = {}
+        prev_mod = self._current_module_name
+        self._current_module_name = sdef.module_name
+        try:
+            for fname, fdecl in field_decls.items():
+                if fname in provided:
+                    values[fname] = provided[fname]
+                elif fdecl.default is not None:
+                    values[fname] = self._eval_expr(fdecl.default, sdef.env)
+                elif any(opt.nullable for opt in fdecl.type_expr.options):
+                    values[fname] = None
+                else:
+                    raise _StallSignal(
+                        UypoStall(
+                            "Missing_Required_Field",
+                            sdef.qualified_name,
+                            f"Missing required field '{fname}' on '{sdef.qualified_name}'.",
+                        )
+                    )
+        finally:
+            self._current_module_name = prev_mod
+
+        for name, field in field_decls.items():
+            self._check_field(name, field, values[name])
+
+        for k, val in provided.items():
+            if k not in values:
+                values[k] = val
+
+        inst = UypoInstance(
+            instance_id=f"inst-{_new_id()}",
+            struct_def=sdef,
+            fields=values,
+            created_frame_depth=self._frame_depth,
+        )
+        self.workspace.instances[inst.instance_id] = inst
+        return inst
+
+    def _call_bound_method(
+        self,
+        bm: BoundMethod,
+        pos: list[Any],
+        named: dict[str, Any],
+        lambdas: dict[str, ASTNode],
+        call_env: Env,
+    ) -> Any:
+        recv, name = bm.receiver, bm.name
+
+        if name == "Is":
+            if len(pos) != 1:
+                raise _StallSignal(UypoStall("Invalid_Arguments", "Is", ".Is() expects one -> Type reference."))
+            return self._check_is_type(recv, pos[0])
+
+        if isinstance(recv, StructureDef) and name == "New":
+            return self.instantiate(recv, pos, named)
+
+        if isinstance(recv, UypoInstance):
+            rdef = self.workspace.resolve_relation(recv.struct_def, name)
+            if rdef is not None:
+                return self._call_relation_def(rdef, recv, pos, named)
+            return self._call_instance_builtin(recv, name, pos, named)
+
+        if isinstance(recv, str):
+            return self._call_text_method(recv, name, pos)
+        if isinstance(recv, list):
+            return self._call_list_method(recv, name, pos, lambdas, call_env)
+        if isinstance(recv, UypoRecord):
+            return self._call_record_method(recv, name, pos)
+        if isinstance(recv, UypoSketch):
+            return self._call_sketch_method(recv, name, pos)
+        if isinstance(recv, UypoApprox):
+            return self._call_approx_method(recv, name, pos)
+        if isinstance(recv, UypoBand):
+            return self._call_band_method(recv, name, pos)
+        if isinstance(recv, HostBridge):
+            return self._call_host_method(recv, name, pos, named)
+        if isinstance(recv, WorkspaceState):
+            return self._call_workspace_method(recv, name)
+        if isinstance(recv, (UypoStall, UypoProductiveStall)) and name == "Inspect":
+            return UypoRecord(recv.to_plain())
+        if isinstance(recv, UypoLogic) and name == "Run":
+            run_env = Env(parent=recv.env, label="logic_run")
+            if "It" in named:
+                run_env.declare("It", named["It"])
+            elif pos:
+                run_env.declare("It", pos[0])
+            for k, v in named.items():
+                run_env.declare(k, v)
+            return self._eval_block(recv.block, run_env, new_scope=False)
+        if _is_number(recv):
+            if name == "Abs":
+                return abs(recv)
+            if name == "Floor":
+                return math.floor(recv)
+            if name == "Ceil":
+                return math.ceil(recv)
+            if name == "Round":
+                digits = int(pos[0]) if pos else 0
+                return round(recv, digits) if digits > 0 else round(recv)
+
+        raise _StallSignal(
+            UypoStall("Unknown_Method", "Evaluator", f"No method '{name}' on {self._value_type_name(recv)}.")
+        )
+
+    def _call_instance_builtin(
+        self,
+        inst: UypoInstance,
+        name: str,
+        pos: list[Any],
+        named: dict[str, Any],
+    ) -> Any:
+        if name == "Snapshot":
+            label = str(named.get("Label", pos[0] if pos else ""))
+            copied = {k: _snapshot_encode(v) for k, v in inst.fields.items()}
+            snap_id = f"snap-{_new_id()}"
+            snap = UypoSnapshot(
+                snapshot_id=snap_id,
+                instance_id=inst.instance_id,
+                structure_name=inst.struct_def.qualified_name,
+                schema_version=inst.struct_def.schema_version,
+                label=label,
+                fields=copied,
+                checksum=inst.checksum(),
+            )
+            self.workspace.snapshots[snap_id] = snap
+            self.workspace.emit_event(
+                "snapshot_captured",
+                {"snapshot_id": snap_id, "instance_id": inst.instance_id, "label": label},
+            )
+            return snap
+
+        if name == "Diff":
+            if len(pos) != 1 or not isinstance(pos[0], UypoSnapshot):
+                raise _StallSignal(UypoStall("Type_Error", "Diff", ".Diff() requires a Snapshot."))
+            snap = pos[0]
+            diffs: dict[str, Any] = {}
+            for k in sorted(set(snap.fields.keys()) | set(inst.fields.keys())):
+                old, new = snap.fields.get(k), inst.fields.get(k)
+                if not uypo_equals(old, new):
+                    diffs[k] = UypoRecord({"From": old, "To": new})
+            return UypoRecord(diffs)
+
+        if name == "Restore":
+            if len(pos) != 1 or not isinstance(pos[0], UypoSnapshot):
+                raise _StallSignal(UypoStall("Type_Error", "Restore", ".Restore() requires a Snapshot."))
+            snap = pos[0]
+            if snap.structure_name != inst.struct_def.qualified_name:
+                raise _StallSignal(
+                    UypoStall(
+                        "Snapshot_Schema_Mismatch",
+                        "Restore",
+                        f"Snapshot is for '{snap.structure_name}', not '{inst.struct_def.qualified_name}'.",
+                    )
+                )
+            inst.fields = {k: _snapshot_encode(v) for k, v in snap.fields.items()}
+            return inst
+
+        if name == "Inspect":
+            return UypoRecord(
+                {
+                    "Instance_ID": inst.instance_id,
+                    "Structure": inst.struct_def.qualified_name,
+                    "Checksum": inst.checksum(),
+                    "Fields": UypoRecord(dict(inst.fields)),
+                }
+            )
+
+        if name == "To_Record":
+            return UypoRecord(dict(inst.fields))
+
+        raise _StallSignal(UypoStall("Unknown_Method", inst.struct_def.qualified_name, f"Unknown method '{name}'."))
+
+    def _call_text_method(self, s: str, name: str, pos: list[Any]) -> Any:
+        if name == "Trim":
+            return s.strip()
+        if name == "Lower":
+            return s.lower()
+        if name == "Upper":
+            return s.upper()
+        if name == "Length":
+            return len(s)
+        if name == "Contains":
+            return str(pos[0]) in s if pos else False
+        if name == "Starts_With":
+            return s.startswith(str(pos[0])) if pos else False
+        if name == "Ends_With":
+            return s.endswith(str(pos[0])) if pos else False
+        if name == "Split":
+            return s.split(str(pos[0]) if pos else None)
+        if name == "Replace":
+            if len(pos) < 2:
+                raise _StallSignal(UypoStall("Invalid_Arguments", "Text.Replace", "Requires (Old, New)."))
+            return s.replace(str(pos[0]), str(pos[1]))
+        if name == "Slice":
+            start = int(pos[0]) if len(pos) > 0 else 0
+            end = int(pos[1]) if len(pos) > 1 and pos[1] is not None else None
+            return s[start:end]
+        raise _StallSignal(UypoStall("Unknown_Method", "Text", f"Text has no method '{name}'."))
+
+    def _call_list_method(
+        self,
+        lst: list[Any],
+        name: str,
+        pos: list[Any],
+        lambdas: dict[str, ASTNode],
+        call_env: Env,
+    ) -> Any:
+        if name == "Append":
+            if len(pos) != 1:
+                raise _StallSignal(UypoStall("Invalid_Arguments", "List.Append", "Append requires one element."))
+            return [*lst, pos[0]]
+        if name == "Concat":
+            if len(pos) != 1 or not isinstance(pos[0], list):
+                raise _StallSignal(UypoStall("Type_Error", "List.Concat", "Concat requires a List."))
+            return [*lst, *pos[0]]
+        if name == "Length":
+            return len(lst)
+        if name == "Is_Empty":
+            return len(lst) == 0
+        if name == "Contains":
+            return bool(pos and any(uypo_equals(x, pos[0]) for x in lst))
+        if name == "Join":
+            sep = str(pos[0]) if pos else ""
+            return sep.join(self._format_text_val(x) for x in lst)
+        if name == "First":
+            return lst[0] if lst else None
+        if name == "Last":
+            return lst[-1] if lst else None
+        if name == "Get":
+            i = int(pos[0])
+            return lst[i] if 0 <= i < len(lst) else (pos[1] if len(pos) > 1 else None)
+        if name == "Slice":
+            start = int(pos[0]) if len(pos) > 0 else 0
+            end = int(pos[1]) if len(pos) > 1 and pos[1] is not None else None
+            return list(lst[start:end])
+        if name == "Remove":
+            return [x for x in lst if not uypo_equals(x, pos[0])] if pos else list(lst)
+        if name == "Reverse":
+            return list(reversed(lst))
+        if name == "Unique":
+            out: list[Any] = []
+            for item in lst:
+                if not any(uypo_equals(item, prev) for prev in out):
+                    out.append(item)
+            return out
+
+        if name in ("Map", "Filter", "Find", "Any", "All") and len(lambdas) == 1:
+            var_name, body_ast = next(iter(lambdas.items()))
+            if name == "Map":
+                return [self._eval_lambda_step(var_name, item, idx, body_ast, call_env) for idx, item in enumerate(lst)]
+            if name == "Filter":
+                kept: list[Any] = []
+                for idx, item in enumerate(lst):
+                    ok = self._eval_lambda_step(var_name, item, idx, body_ast, call_env)
+                    self._assert_bool_or_propagate(ok, "Filter")
+                    if ok:
+                        kept.append(item)
+                return kept
+            if name == "Find":
+                for idx, item in enumerate(lst):
+                    ok = self._eval_lambda_step(var_name, item, idx, body_ast, call_env)
+                    self._assert_bool_or_propagate(ok, "Find")
+                    if ok:
+                        return item
+                return None
+            if name in ("Any", "All"):
+                for idx, item in enumerate(lst):
+                    ok = self._eval_lambda_step(var_name, item, idx, body_ast, call_env)
+                    self._assert_bool_or_propagate(ok, name)
+                    if name == "Any" and ok:
+                        return True
+                    if name == "All" and not ok:
+                        return False
+                return name == "All"
+        raise _StallSignal(UypoStall("Unknown_Method", "List", f"List has no method '{name}'."))
+
+    def _eval_lambda_step(self, var_name: str, item: Any, idx: int, body_ast: ASTNode, parent_env: Env) -> Any:
+        child = Env(parent=parent_env, label="lambda")
+        child.declare(var_name, item)
+        child.declare("Item", item)
+        child.declare("Index", idx)
+        return self._eval_expr(body_ast, child)
+
+    def _call_record_method(self, rec: UypoRecord, name: str, pos: list[Any]) -> Any:
+        if name == "Has":
+            return bool(pos and str(pos[0]) in rec.fields)
+        if name == "Get":
+            if not pos:
+                return None
+            key = str(pos[0])
+            return rec.fields[key] if key in rec.fields else (pos[1] if len(pos) > 1 else None)
+        if name == "Keys":
+            return list(rec.fields.keys())
+        if name == "Values":
+            return list(rec.fields.values())
+        if name == "Entries":
+            return [UypoRecord({"Key": k, "Value": v}) for k, v in rec.fields.items()]
+        if name == "Set":
+            if len(pos) < 2:
+                raise _StallSignal(UypoStall("Invalid_Arguments", "Record.Set", "Requires (Key, Value)."))
+            updated = dict(rec.fields)
+            updated[str(pos[0])] = pos[1]
+            return UypoRecord(updated)
+        if name == "Merge":
+            if len(pos) != 1 or not isinstance(pos[0], UypoRecord):
+                raise _StallSignal(UypoStall("Type_Error", "Record.Merge", "Requires another Record."))
+            merged = dict(rec.fields)
+            merged.update(pos[0].fields)
+            return UypoRecord(merged)
+        if name == "Length":
+            return len(rec.fields)
+        raise _StallSignal(UypoStall("Unknown_Method", "Record", f"Record has no method '{name}'."))
+
+    def _call_sketch_method(self, sk: UypoSketch, name: str, pos: list[Any]) -> Any:
+        if name == "Has":
+            return bool(pos and str(pos[0]) in sk.fields)
+        if name == "Fields":
+            return list(sk.fields.keys())
+        if name == "Inspect":
+            return UypoRecord(
+                {"Sketch_ID": sk.sketch_id, "Name": sk.name, "Fields": UypoRecord(dict(sk.fields))}
+            )
+        if name == "Crystallize":
+            if len(pos) != 1:
+                raise _StallSignal(
+                    UypoStall("Invalid_Arguments", "Sketch.Crystallize", "Requires a Structure or -> Structure reference.")
+                )
+            target = pos[0]
+            if isinstance(target, UypoReference):
+                target = self.workspace.resolve_structure(target.path_str, self._current_module_name)
+            elif isinstance(target, str):
+                target = self.workspace.resolve_structure(target, self._current_module_name)
+            if not isinstance(target, StructureDef):
+                raise _StallSignal(UypoStall("Unknown_Structure", "Sketch.Crystallize", "Target is not a registered Structure."))
+            target_fields = self._collect_struct_fields(target)
+            lower_map = {k.lower(): k for k in target_fields}
+            mapped: dict[str, Any] = {}
+            for k, v in sk.fields.items():
+                if k in target_fields:
+                    mapped[k] = v
+                elif k.lower() in lower_map:
+                    mapped[lower_map[k.lower()]] = v
+                elif target.extensible:
+                    mapped[k] = v
+            return self.instantiate(target, (), mapped)
+        raise _StallSignal(UypoStall("Unknown_Method", "Sketch", f"Sketch has no method '{name}'."))
+
+    def _call_approx_method(self, ap: UypoApprox, name: str, pos: list[Any]) -> Any:
+        if name == "Width":
+            return ap.high - ap.low
+        if name == "Midpoint":
+            return ap.center
+        if name == "Contains":
+            if not pos:
+                return False
+            x = pos[0]
+            if _is_number(x):
+                return ap.low <= float(x) <= ap.high
+            if isinstance(x, UypoApprox):
+                return ap.low <= x.low and x.high <= ap.high
+            return False
+        if name == "Overlaps":
+            if not pos:
+                return False
+            x = pos[0]
+            if isinstance(x, (UypoApprox, UypoBand)):
+                return not (ap.high < x.low or x.high < ap.low)
+            if _is_number(x):
+                return ap.low <= float(x) <= ap.high
+            return False
+        raise _StallSignal(UypoStall("Unknown_Method", "Approx", f"Approx has no method '{name}'."))
+
+    def _call_band_method(self, band: UypoBand, name: str, pos: list[Any]) -> Any:
+        if name == "Contains":
+            if not pos:
+                return False
+            x = pos[0]
+            if _is_number(x):
+                return band.low <= float(x) <= band.high
+            if isinstance(x, UypoApprox):
+                if band.low <= x.low and x.high <= band.high:
+                    return True
+                if x.high < band.low or x.low > band.high:
+                    return False
+                ps = UypoProductiveStall(
+                    reason="Uncertain_Band_Membership",
+                    yield_note=f"Interval [{x.low}..{x.high}] partially overlaps Band('{band.label}', {band.low}..{band.high}).",
+                )
+                self.workspace.productive_stalls.append(ps)
+                return ps
+            return False
+        if name == "Overlaps":
+            return bool(pos and isinstance(pos[0], (UypoBand, UypoApprox)) and not (band.high < pos[0].low or pos[0].high < band.low))
+        if name == "Above":
+            return bool(pos and _is_number(pos[0]) and band.low > float(pos[0]))
+        if name == "Below":
+            return bool(pos and _is_number(pos[0]) and band.high < float(pos[0]))
+        raise _StallSignal(UypoStall("Unknown_Method", "Band", f"Band has no method '{name}'."))
+
+    def _call_host_method(
+        self,
+        host: HostBridge,
+        name: str,
+        pos: list[Any],
+        named: dict[str, Any],
+    ) -> Any:
+        if name == "Has_Capability":
+            return bool(pos and host.has_capability(str(pos[0])))
+        if name == "Emit":
+            self._check_external_allowed("Emit", "Host.Emit")
+            val = pos[0] if pos else named.get("Value")
+            host.emitted.append(val)
+            if host.emit_sink is not None:
+                host.emit_sink(val)
+            self.workspace.emit_event("host_emit", {"value": to_plain_data(val)})
+            return val
+        if name == "Invoke_Tool":
+            self._check_external_allowed("External_Tool", "Host.Invoke_Tool")
+            tool_name = str(named.get("Name", pos[0] if pos else ""))
+            raw_args = named.get("Args", pos[1] if len(pos) > 1 else UypoRecord({}))
+            args_dict = (
+                raw_args.fields
+                if isinstance(raw_args, UypoRecord)
+                else (dict(raw_args) if isinstance(raw_args, Mapping) else {})
+            )
+            handler = host.tool_handlers.get(tool_name)
+            if handler is None:
+                return UypoStall(
+                    reason="Missing_Capability",
+                    source="Host.Invoke_Tool",
+                    detail=f"No allowlisted Host tool handler wired for '{tool_name}'.",
+                )
+            return handler(args_dict)
+        if name == "Now":
+            self._check_external_allowed("Clock", "Host.Now")
+            import datetime
+
+            return datetime.datetime.now(datetime.timezone.utc).isoformat()
+        raise _StallSignal(UypoStall("Unknown_Method", "Host", f"Host has no method '{name}'."))
+
+    def _call_workspace_method(self, ws: WorkspaceState, name: str) -> Any:
+        if name == "Stalls":
+            return list(ws.stalls)
+        if name == "Productive_Stalls":
+            return list(ws.productive_stalls)
+        if name == "Bindings":
+            return UypoRecord({k: self._value_type_name(v) for k, v in ws.root_env.bindings.items()})
+        if name == "Instances":
+            return list(ws.instances.values())
+        raise _StallSignal(UypoStall("Unknown_Method", "Workspace", f"Workspace has no method '{name}'."))
+
+    # ------------------------------------------------------------------
+    # Type & Formatting Helpers
+    # ------------------------------------------------------------------
+
+    def _value_type_name(self, val: Any) -> str:
+        if val is None:
+            return "Null"
+        if isinstance(val, bool):
+            return "Boolean"
+        if _is_number(val):
+            return "Number"
+        if isinstance(val, str):
+            return "Text"
+        if isinstance(val, list):
+            return "List"
+        if isinstance(val, UypoRecord):
+            return "Record"
+        if isinstance(val, UypoInstance):
+            return val.struct_def.qualified_name
+        if isinstance(val, UypoStall):
+            return "Stall"
+        if isinstance(val, UypoProductiveStall):
+            return "Productive_Stall"
+        if isinstance(val, UypoSemanticProposal):
+            return "Semantic_Proposal"
+        if isinstance(val, UypoApprox):
+            return "Approx"
+        if isinstance(val, UypoBand):
+            return "Band"
+        if isinstance(val, UypoSketch):
+            return "Sketch"
+        if isinstance(val, UypoSnapshot):
+            return "Snapshot"
+        if isinstance(val, UypoReference):
+            return "Reference"
+        if isinstance(val, UypoLogic):
+            return "Logic"
+        return type(val).__name__
+
+    def _check_is_type(self, val: Any, ref: Any) -> bool:
+        if isinstance(ref, UypoReference):
+            target = ref.path_str
+        elif isinstance(ref, StructureDef):
+            target = ref.qualified_name
+        elif isinstance(ref, str):
+            target = ref
+        else:
+            return False
+
+        builtin_checks: dict[str, Callable[[Any], bool]] = {
+            "Stall": lambda v: isinstance(v, UypoStall),
+            "Productive_Stall": lambda v: isinstance(v, UypoProductiveStall),
+            "Semantic_Proposal": lambda v: isinstance(v, UypoSemanticProposal),
+            "Approx": lambda v: isinstance(v, UypoApprox),
+            "Band": lambda v: isinstance(v, UypoBand),
+            "Sketch": lambda v: isinstance(v, UypoSketch),
+            "Number": _is_number,
+            "Text": lambda v: isinstance(v, str),
+            "Boolean": lambda v: isinstance(v, bool),
+            "Null": lambda v: v is None,
+            "List": lambda v: isinstance(v, list),
+            "Record": lambda v: isinstance(v, UypoRecord),
+            "Snapshot": lambda v: isinstance(v, UypoSnapshot),
+            "Reference": lambda v: isinstance(v, UypoReference),
+            "Logic": lambda v: isinstance(v, UypoLogic),
+            "Instance": lambda v: isinstance(v, UypoInstance),
+            "Any": lambda _v: True,
+        }
+        if target in builtin_checks:
+            return builtin_checks[target](val)
+        if isinstance(val, UypoInstance):
+            cur: StructureDef | None = val.struct_def
+            visited = set()
+            while cur is not None and cur.qualified_name not in visited:
+                visited.add(cur.qualified_name)
+                if cur.qualified_name == target or cur.name == target:
+                    return True
+                cur = (
+                    self.workspace.resolve_structure(cur.parent_name, cur.module_name)
+                    if cur.parent_name
+                    else None
+                )
+        return False
+
+    def _format_text_val(self, val: Any) -> str:
+        if val is None:
+            return "Null"
+        if isinstance(val, bool):
+            return "True" if val else "False"
+        if isinstance(val, str):
+            return val
+        if isinstance(val, UypoApprox):
+            return f"{val.low}..{val.high}"
+        if isinstance(val, UypoBand):
+            return f"Band({val.label}: {val.low}..{val.high})"
+        if isinstance(val, UypoInstance):
+            return f"{val.struct_def.name}({val.instance_id})"
+        return str(val)
+
+
+# ----------------------------------------------------------------------
+# Standalone Self-Test & CLI
+# ----------------------------------------------------------------------
+
+
+def _run_selftest() -> int:
+    failures = 0
+
+    def check(label: str, cond: bool, detail: str = "") -> None:
+        nonlocal failures
+        status = "PASS" if cond else "FAIL"
+        if not cond:
+            failures += 1
+        print(f"[{status}] {label:<30} {detail}")
+
+    # 1. Core structs, snapshot, diff & transaction rollback
+    ev = UypoEvaluator()
+    res = ev.eval_source(
+        """
+Structure Chamber : Extensible {
+    Title   : Text
+    Tension : Number = 0
+}
+C := Chamber.New(Title = "Porch", Tension = 2)
+Snap := C.Snapshot(Label = "Init")
+C.Tension = 5
+Diff_Rec := C.Diff(Snap)
+Tx_Res := Transaction {
+    C.Tension = 99
+    Must False Else "Forced_Abort"
+}
+(
+    After_Tx = C.Tension,
+    Diff_To  = Diff_Rec.Tension.To,
+    Tx_Stall = Tx_Res.Is(-> Stall)
+)
+""",
+        mode="Strict",
+    )
+    check(
+        "struct_diff_and_tx_rollback",
+        isinstance(res, UypoRecord)
+        and res.fields["After_Tx"] == 5
+        and res.fields["Diff_To"] == 5
+        and res.fields["Tx_Stall"] is True,
+        f"result={to_plain_data(res)}",
+    )
+
+    # 2. Epistemic immunity: Try/On_Stall catches Stall but NOT Productive_Stall
+    res2 = ev.eval_source(
+        """
+Caught := Try {
+    (10 / 0)
+} On_Stall {
+    It.Reason
+}
+Immune := Try {
+    Productive_Stall(Reason = "Benevolence_Vs_Mischief", Yield = "Keep open")
+} On_Stall {
+    "SHOULD_NOT_CATCH"
+}
+(Caught = Caught, Immune_Is_PS = Immune.Is(-> Productive_Stall))
+""",
+        mode="Strict",
+    )
+    check(
+        "epistemic_immunity",
+        isinstance(res2, UypoRecord)
+        and res2.fields["Caught"] == "Division_By_Zero"
+        and res2.fields["Immune_Is_PS"] is True,
+        f"result={to_plain_data(res2)}",
+    )
+
+    # 3. v6.1 Imprecision: Approx arithmetic, overlap -> Productive_Stall, Band & Sketch.Crystallize
+    res3 = ev.eval_source(
+        """
+Structure Table {
+    Legs : Number
+    Top  : Text
+    Note : Text = "draft"
+}
+A := 3..5
+B := 4..6
+C := 8..10
+Disjoint_Cmp := A < C
+Overlap_Cmp  := A < B
+Dim_Light    := Band("Dim", Low = 0.1, High = 0.35)
+Sketch Bench : legs = 4, top = "flat"
+Missing_Val  := Bench.NonExistentField
+Real_Table   := Bench.Crystallize(-> Table)
+(
+    Sum_High     = (A + B).High,
+    Disjoint     = Disjoint_Cmp,
+    Overlap_PS   = Overlap_Cmp.Is(-> Productive_Stall),
+    In_Band      = Dim_Light.Contains(0.25),
+    Missing_Null = Missing_Val == Null,
+    Table_Legs   = Real_Table.Legs,
+    Table_Top    = Real_Table.Top
+)
+""",
+        mode="Strict",
+    )
+    check(
+        "v61_imprecision_and_sketch",
+        isinstance(res3, UypoRecord)
+        and res3.fields["Sum_High"] == 11.0
+        and res3.fields["Disjoint"] is True
+        and res3.fields["Overlap_PS"] is True
+        and res3.fields["In_Band"] is True
+        and res3.fields["Missing_Null"] is True
+        and res3.fields["Table_Legs"] == 4
+        and res3.fields["Table_Top"] == "flat",
+        f"result={to_plain_data(res3)}",
+    )
+
+    # 4. External_In_Transaction blocked cleanly
+    res4 = ev.eval_source(
+        """
+Transaction {
+    Host.Emit("should fail inside tx")
+}
+""",
+        mode="Strict",
+    )
+    check(
+        "external_in_transaction",
+        isinstance(res4, UypoStall) and res4.reason == "External_In_Transaction",
+        f"reason={res4.reason if isinstance(res4, UypoStall) else res4}",
+    )
+
+    # A stored Logic and its alias must keep sharing the same captured counter.
+    closure_result = ev.eval_source(
+        """
+Structure Callback_Box { Jobs: List<Logic> = [] }
+Function Make_Counter() -> Logic {
+    Count := 0
+    {
+        Count = Count + 1
+        Count
+    }
+}
+Counter := Make_Counter()
+Box := Callback_Box.New([Counter])
+Aborted := Transaction {
+    Box.Jobs.First().Run()
+    Must False Else "Abort_Counter"
+}
+[Aborted.Reason, Counter.Run(), Box.Jobs.First().Run()]
+""",
+        mode="Strict",
+    )
+    check("stored_logic_rollback", closure_result == ["Abort_Counter", 1, 2], str(closure_result))
+
+    total = 5
+    print(f"\nEvaluator selftest: {total - failures}/{total} passed.")
+    return 0 if failures == 0 else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Uypocessor Uypocode v6.1 AST Evaluator CLI.")
+    ap.add_argument("file", nargs="?", help="Optional .uypo file to execute directly.")
+    ap.add_argument("--mode", default="Strict", choices=("Strict", "Guided", "Open"))
+    ap.add_argument("--selftest", action="store_true", help="Run built-in evaluator self-tests.")
+    args = ap.parse_args()
+
+    if args.selftest:
+        return _run_selftest()
+    if not args.file:
+        ap.print_help()
+        return 2
+
+    path = Path(args.file)
+    ev = UypoEvaluator()
+    out = ev.eval_source(path.read_text(encoding="utf-8"), mode=args.mode, source_name=str(path))
+    print(json.dumps(to_plain_data(out), indent=2))
+    return 1 if isinstance(out, UypoStall) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

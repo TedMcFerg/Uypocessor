@@ -1,0 +1,96 @@
+// @uypo-kind: dictionary
+Dictionary Systems {
+    "Stocks, capacity limits and transfers between named resources."
+    Version = "0.1.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [Stock, Flow, Default_Stock, Transfer, Assess_Supply]
+
+    Boundary {
+        Models = "Conserved transfers and bounded inflows and outflows per time step"
+        Does_Not_Grant = ["Implicit_Unit_Conversion", "Negative_Inventory", "Estimated_Commit"]
+    }
+
+    Structure Stock {
+        Name: Text
+        Unit: Text
+        Level: Number = 0
+        Capacity: Number? = Null
+    }
+
+    Structure Flow : Read_Only {
+        Inflow: Number = 0
+        Outflow: Number = 0
+        Duration: Number = 1
+    }
+
+    Function Validate_Stock(S: Stock) -> Boolean : Pure {
+        Must S.Is(Stock) Else "Invalid_Stock"
+        Must S.Name.Trim() != "" and S.Unit.Trim() != "" Else "Missing_Stock_Label"
+        Must Type_Of(S.Level) == "Number" and S.Level >= 0 Else "Invalid_Level"
+        If S.Capacity != Null {
+            Must Type_Of(S.Capacity) == "Number" and S.Capacity >= S.Level Else "Invalid_Capacity"
+        }
+        True
+    }
+
+    Function Default_Stock(Name: Text, Unit: Text, Level: Number = 0, Capacity: Number? = Null) -> Stock : Pure {
+        S := Stock.New(Name, Unit, Level, Capacity)
+        Validate_Stock(S)
+        S
+    }
+
+    // Flow rates apply over the same interval. Check the net level before committing.
+    Relation Stock.Project(Change: Flow) -> Number : Read {
+        Validate_Stock(Self)
+        Must Change.Is(Flow) Else "Invalid_Flow"
+        Must Type_Of(Change.Duration) == "Number" and Change.Duration > 0 Else "Invalid_Duration"
+        Must Type_Of(Change.Inflow) == "Number" and Change.Inflow >= 0 Else "Invalid_Inflow"
+        Must Type_Of(Change.Outflow) == "Number" and Change.Outflow >= 0 Else "Invalid_Outflow"
+        Next := Self.Level + (Change.Inflow - Change.Outflow) * Change.Duration
+        Must Next >= 0 Else "Insufficient_Stock"
+        Must Self.Capacity == Null or Next <= Self.Capacity Else "Capacity_Exceeded"
+        Next
+    }
+
+    Relation Stock.Advance(Change: Flow) -> Number : Write {
+        Self.Level = Self.Project(Change)
+        Self.Level
+    }
+
+    Function Transfer(From: Stock, To: Stock, Amount: Number) -> Record : Write {
+        Validate_Stock(From)
+        Validate_Stock(To)
+        Must From != To Else "Same_Stock"
+        Must From.Unit == To.Unit Else "Unit_Mismatch"
+        Must Type_Of(Amount) == "Number" and Amount > 0 Else "Invalid_Amount"
+        Must From.Level >= Amount Else "Insufficient_Stock"
+        Must To.Capacity == Null or To.Level + Amount <= To.Capacity Else "Capacity_Exceeded"
+        Transaction {
+            From.Level = From.Level - Amount
+            To.Level = To.Level + Amount
+            (Moved = Amount, Unit = From.Unit, Remaining = From.Level, Received_Level = To.Level)
+        }
+    }
+
+    // Compare the full interval. An uncertain request never moves stock.
+    Function Assess_Supply(Available: Stock, Demand: Number | Approx | Band) -> Record : Read {
+        Validate_Stock(Available)
+        Interval := Demand.Is(-> Approx) or Demand.Is(-> Band)
+        Must Interval or Type_Of(Demand) == "Number" Else "Invalid_Demand"
+        Low := If Interval { Demand.Low } Else { Demand }
+        High := If Interval { Demand.High } Else { Demand }
+        Must Low >= 0 and High >= Low Else "Invalid_Demand"
+        Decision := If Available.Level >= High {
+            "Sufficient"
+        } Else If Available.Level < Low {
+            "Insufficient"
+        } Else {
+            "Uncertain"
+        }
+        (Status = Decision, Unit = Available.Unit, Min_Shortfall = Max(0, Low - Available.Level),
+            Max_Shortfall = Max(0, High - Available.Level))
+    }
+}

@@ -1,0 +1,72 @@
+// @uypo-kind: dictionary
+Dictionary Recursion {
+    "Bounded feedback, convergence, exact cycles and folds over finite sequences."
+    Version = "0.1.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [Until_Stable, Feed_Back, Fold, Cascade_Through]
+
+    Boundary {
+        Models = "Repeated evaluation of caller-supplied Logic within an explicit step limit"
+        Does_Not_Grant = ["Unlimited_Recursion", "Automatic_Convergence", "Callback_Isolation"]
+    }
+
+    Function Check_Limit(Limit: Number) -> Boolean : Pure {
+        Must Type_Of(Limit) == "Number" and Limit % 1 == 0 and Limit >= 1 and Limit <= 256 Else "Invalid_Depth"
+        True
+    }
+
+    // Give explicit Return statements inside a callback their own call frame.
+    Function Apply(Step: Logic, Value: Any, Position: Number, State: Any = Null) -> Any : Write {
+        Step.Run(It = Value, Index = Position, Acc = State)
+    }
+
+    // Blocks receive It = previous value and Index = zero-based step.
+    // The trace includes the initial state and the terminating sample.
+    Function Until_Stable(Initial: Number, Step: Logic, Tolerance: Number = 0.0001, Max_Steps: Number = 32) -> Record : Write {
+        Check_Limit(Max_Steps)
+        Must Type_Of(Initial) == "Number" and Type_Of(Step) == "Logic" Else "Invalid_Iteration"
+        Must Type_Of(Tolerance) == "Number" and Tolerance >= 0 Else "Invalid_Tolerance"
+        History := [Initial]
+        Current := Initial
+        Count := 0
+        Status := "Depth_Limit"
+        While Count < Max_Steps {
+            Next := Apply(Step, Current, Count)
+            If Next.Is(-> Stall) or Next.Is(-> Productive_Stall) { Return Next }
+            Must Type_Of(Next) == "Number" Else "Non_Numeric_Step"
+            Count = Count + 1
+            If Abs(Next - Current) <= Tolerance {
+                Status = "Converged"
+            } Else If History.Contains(Next) {
+                Status = "Cycle"
+            }
+            History = History.Append(Next)
+            Current = Next
+            If Status != "Depth_Limit" { Break }
+        }
+        (Status = Status, Value = Current, Steps = Count, Trace = History)
+    }
+
+    Function Feed_Back(Initial: Number, Target: Number, Gain: Number, Tolerance: Number = 0.0001, Max_Steps: Number = 32) -> Record : Write {
+        Must Type_Of(Target) == "Number" and Type_Of(Gain) == "Number" Else "Invalid_Feedback"
+        Until_Stable(Initial, { It + Gain * (Target - It) }, Tolerance, Max_Steps)
+    }
+
+    Function Fold(Items: List<Any>, Initial: Any, Combine: Logic) -> Any : Write {
+        Must Type_Of(Items) == "List" and Type_Of(Combine) == "Logic" Else "Invalid_Fold"
+        Accumulator := Initial
+        Items.Each(Value) {
+            Accumulator = Apply(Combine, Value, Index, Accumulator)
+            If Accumulator.Is(-> Stall) or Accumulator.Is(-> Productive_Stall) { Return Accumulator }
+        }
+        Accumulator
+    }
+
+    Function Cascade_Through(Initial: Any, Stages: List<Logic>) -> Any : Write {
+        Must Stages.All(S => Type_Of(S) == "Logic") Else "Invalid_Stage"
+        Fold(Stages, Initial, { Apply(It, Acc, Index) })
+    }
+}

@@ -1,0 +1,456 @@
+// @uypo-kind: dictionary
+// Provenance-Strict Working, Episodic & Semantic Memory Store — Native Uypocode v6.1
+// Target path: dictionaries/cognitive/memory_store.uypo
+// Zero dependencies; mounts onto Character_Suit, or Persistence_Bridge.
+
+Dictionary Memory_Store {
+    "Composable, provenance-strict working, episodic, and semantic memory store with deterministic salience decay and bounded retrieval"
+    Version  = "1.0.0"
+    Language = "6.1"
+    Mode     = Strict
+    Depends  = []
+    Requires = []
+    Exports  = [
+        // Core Memory Structures
+        Working_Slot, Episodic_Record, Semantic_Fact,
+        Recall_Query, Recall_Result, Consolidation_Report,
+        Memory_Bank,
+
+        // Pure Factories & Validators
+        Valid_Provenance_Tags, Assert_Valid_Provenance, Default_Memory_Bank
+    ]
+
+    Boundary {
+        Models = "Bounded working-memory slots, append-only episodic records, provenance-tagged semantic facts, deterministic salience decay, consolidation pipelines, and cue-based retrieval"
+        Does_Not_Grant = [
+            "Unverified_Fabrication_As_Memory",
+            "Silent_Provenance_Overwrite",
+            "True_Biological_Episodic_Qualia",
+            "Unbounded_Context_Retention",
+            "Implicit_Disk_Persistence"
+        ]
+    }
+
+    // ========================================================================
+    // Section 1.0: Core Memory Structures
+    // ========================================================================
+
+    Structure Working_Slot : Extensible {
+        "Active, bounded short-term memory item inside the current working window"
+        Slot_ID       : Text
+        Content       : Text
+        Tags          : List<Text> = []
+        Provenance    : Text       = "Observed"   // "Observed" | "User_Stated" | "Consolidated" | "External_Imported" | "Inferred_Proposal"
+        Source_Ref    : Text?      = Null         // Turn ID, tick, or external artifact ID
+        Salience      : Number     = 0.80         // [0.0, 1.0]
+        Emotional_Val : Number     = 0.0          // Optional affect weight [-1.0, 1.0] from Emotions
+        Pinned        : Boolean    = False        // Immune to decay and automatic eviction
+        Created_Tick  : Number     = 0
+        Last_Accessed : Number     = 0
+        Access_Count  : Number     = 0
+    }
+
+    Structure Episodic_Record : Read_Only {
+        "Immutable, provenance-tagged record of a specific past event or interaction"
+        Episode_ID    : Text
+        Summary       : Text
+        Participants  : List<Text> = []
+        Tags          : List<Text> = []
+        Provenance    : Text       = "Consolidated"
+        Source_Refs   : List<Text> = []
+        Salience      : Number     = 0.70         // Snapshot salience at consolidation time [0.0, 1.0]
+        Emotional_Val : Number     = 0.0          // [-1.0, 1.0]
+        Recorded_Tick : Number     = 0
+        Archived      : Boolean    = False
+    }
+
+    Structure Semantic_Fact : Extensible {
+        "Distilled, reusable knowledge claim linked back to its supporting provenance"
+        Fact_ID          : Text
+        Subject          : Text
+        Predicate        : Text
+        Object_Value     : Any
+        Confidence       : Number     = 0.80      // [0.0, 1.0]
+        Confidence_Band  : Any        = Null      // Optional v6.1 Band(...) qualitative certainty
+        Salience         : Number     = 0.75      // [0.0, 1.0]
+        Provenance       : Text       = "User_Stated"
+        Supporting_Refs  : List<Text> = []        // Episode_IDs or Source_Refs backing this fact
+        Pinned           : Boolean    = False
+        Last_Verified_At : Number     = 0
+    }
+
+    Structure Recall_Query : Read_Only {
+        "Bounded retrieval specification executed against Memory_Bank"
+        Cue                : Text
+        Limit              : Number     = 5       // Hard-capped to protect prompt budgets
+        Min_Salience       : Number     = 0.15
+        Allowed_Provenance : List<Text> = ["Observed", "User_Stated", "Consolidated", "External_Imported"]
+        Include_Working    : Boolean    = True
+        Include_Episodic   : Boolean    = True
+        Include_Semantic   : Boolean    = True
+        Include_Archived   : Boolean    = False
+    }
+
+    Structure Recall_Result : Read_Only {
+        "Structured retrieval envelope preserving provenance and surfacing conflicts honestly"
+        Query_Cue        : Text
+        Working_Hits     : List<Working_Slot>     = []
+        Episodic_Hits    : List<Episodic_Record>  = []
+        Semantic_Hits    : List<Semantic_Fact>    = []
+        Total_Returned   : Number                 = 0
+        Conflict_Markers : List<Productive_Stall> = []
+    }
+
+    Structure Consolidation_Report : Read_Only {
+        "Audit summary returned by Memory_Bank.Consolidate()"
+        Promoted_Episodes : Number = 0
+        Extracted_Facts   : Number = 0
+        Evicted_Slots     : Number = 0
+        Remaining_Working : Number = 0
+        Consolidated_Tick : Number = 0
+    }
+
+    // ========================================================================
+    // Section 2.0: The Composable Container (Memory_Bank)
+    // ========================================================================
+
+    Structure Memory_Bank : Extensible {
+        "Self-contained working, episodic, and semantic memory subsystem"
+        Owner_Ref               : Reference?             = Null
+        Current_Tick            : Number                 = 0
+        Working_Capacity        : Number                 = 12
+        Decay_Rate              : Number                 = 0.10    // Multiplicative salience decay per step
+        Consolidation_Threshold : Number                 = 0.65    // Min salience to promote Working -> Episodic
+        Eviction_Threshold      : Number                 = 0.10    // Below this, unpinned slots may be pruned
+        Working_Slots           : List<Working_Slot>     = []
+        Episodic_Log            : List<Episodic_Record>  = []
+        Semantic_Facts          : List<Semantic_Fact>    = []
+        Open_Conflicts          : List<Productive_Stall> = []
+        Continuity_Status       : Any                    = Productive_Stall(
+            Reason = "Functional_Continuity_Only",
+            Yield  = "Externalized memory state without claiming biological episodic qualia"
+        )
+    }
+
+    // ========================================================================
+    // Section 3.0: Pure Factories & Provenance Guards
+    // ========================================================================
+
+    Function Valid_Provenance_Tags() -> List<Text> : Pure {
+        "Canonical provenance vocabulary preventing conflation of recalled and invented content"
+        ["Observed", "User_Stated", "Consolidated", "External_Imported", "Inferred_Proposal"]
+    }
+
+    Function Assert_Valid_Provenance(Tag: Text) -> Boolean : Pure {
+        "Verify Tag belongs to Valid_Provenance_Tags(); stalls with Invalid_Provenance otherwise"
+        Must Valid_Provenance_Tags().Contains(Tag) Else "Invalid_Provenance"
+        True
+    }
+
+    Function Default_Memory_Bank() -> Memory_Bank : Pure {
+        "Instantiate a clean Memory_Bank with conservative defaults for local LLM context budgets"
+        Memory_Bank.New()
+    }
+
+    // ========================================================================
+    // Section 4.0: Core Memory Operations
+    // ========================================================================
+
+    Relation Memory_Bank.Encode_Working(
+        Slot_ID       : Text,
+        Content       : Text,
+        Provenance    : Text       = "Observed",
+        Tags          : List<Text> = [],
+        Salience      : Number     = 0.80,
+        Emotional_Val : Number     = 0.0,
+        Source_Ref    : Text?      = Null,
+        Pinned        : Boolean    = False
+    ) -> Working_Slot : Write {
+        "Add a new bounded item to Working_Slots; stalls on invalid provenance or out-of-range salience"
+        Contract = [
+            "Reject Provenance outside Valid_Provenance_Tags()",
+            "Keep Salience within [0.0, 1.0] and Emotional_Val within [-1.0, 1.0]",
+            "Never silently overwrite an existing Pinned slot"
+        ]
+
+        Assert_Valid_Provenance(Tag = Provenance)
+        Must Slot_ID.Trim().Length() > 0 Else "Empty_Slot_ID"
+        Must Content.Trim().Length() > 0 Else "Empty_Memory_Content"
+        Must Salience >= 0.0 and Salience <= 1.0 Else "Salience_Out_Of_Range"
+        Must Emotional_Val >= -1.0 and Emotional_Val <= 1.0 Else "Emotional_Val_Out_Of_Range"
+
+        Clean_ID := Slot_ID.Trim()
+        Self.Working_Slots.Each(Existing) {
+            If Existing.Slot_ID == Clean_ID and Existing.Pinned {
+                Must False Else "Silent_Provenance_Overwrite"
+            }
+        }
+
+        Self.Current_Tick = Self.Current_Tick + 1
+        Slot := Working_Slot.New(
+            Slot_ID       = Clean_ID,
+            Content       = Content.Trim(),
+            Tags          = Tags,
+            Provenance    = Provenance,
+            Source_Ref    = Source_Ref,
+            Salience      = Salience,
+            Emotional_Val = Emotional_Val,
+            Pinned        = Pinned,
+            Created_Tick  = Self.Current_Tick,
+            Last_Accessed = Self.Current_Tick,
+            Access_Count  = 1
+        )
+        Self.Working_Slots = Self.Working_Slots.Append(Slot)
+        Slot
+    }
+
+    Relation Memory_Bank.Store_Fact(
+        Fact_ID         : Text,
+        Subject         : Text,
+        Predicate       : Text,
+        Object_Value    : Any,
+        Provenance      : Text       = "User_Stated",
+        Confidence      : Number     = 0.85,
+        Supporting_Refs : List<Text> = [],
+        Pinned          : Boolean    = False
+    ) -> Semantic_Fact : Write {
+        "Register a provenance-tagged Semantic_Fact; logs a Productive_Stall if it contradicts an existing fact on (Subject, Predicate)"
+        Contract = [
+            "Never silently overwrite a contradicting Semantic_Fact with a different Object_Value",
+            "Record conflicts in Self.Open_Conflicts as Productive_Stall(Reason = Memory_Conflict)"
+        ]
+
+        Assert_Valid_Provenance(Tag = Provenance)
+        Must Fact_ID.Trim().Length() > 0 Else "Empty_Fact_ID"
+        Must Subject.Trim().Length() > 0 Else "Empty_Fact_Subject"
+        Must Predicate.Trim().Length() > 0 Else "Empty_Fact_Predicate"
+        Must Confidence >= 0.0 and Confidence <= 1.0 Else "Confidence_Out_Of_Range"
+
+        Clean_ID := Fact_ID.Trim()
+        Self.Current_Tick = Self.Current_Tick + 1
+
+        Self.Semantic_Facts.Each(Existing) {
+            If Existing.Subject == Subject and Existing.Predicate == Predicate and Existing.Object_Value != Object_Value {
+                Conflict := Productive_Stall(
+                    Reason = "Memory_Conflict",
+                    Yield  = "Conflict on " + Subject + "." + Predicate + " between " + Existing.Fact_ID + " and " + Clean_ID + "; preserved competing facts without silent overwrite"
+                )
+                Self.Open_Conflicts = Self.Open_Conflicts.Append(Conflict)
+            }
+        }
+
+        Fact := Semantic_Fact.New(
+            Fact_ID          = Clean_ID,
+            Subject          = Subject,
+            Predicate        = Predicate,
+            Object_Value     = Object_Value,
+            Confidence       = Confidence,
+            Salience         = 0.80,
+            Provenance       = Provenance,
+            Supporting_Refs  = Supporting_Refs,
+            Pinned           = Pinned,
+            Last_Verified_At = Self.Current_Tick
+        )
+        Self.Semantic_Facts = Self.Semantic_Facts.Append(Fact)
+        Fact
+    }
+
+    Relation Memory_Bank.Decay_Salience(Steps: Number = 1) -> Memory_Bank : Write {
+        "Deterministically decay Salience on all unpinned Working_Slots and Semantic_Facts, pruning decayed unpinned slots below Eviction_Threshold"
+        Contract = [
+            "Pinned items MUST NOT decay",
+            "Salience MUST remain clamped to [0.0, 1.0]",
+            "Episodic_Log entries are Read_Only and never mutated in place"
+        ]
+
+        Must Steps >= 1 Else "Invalid_Decay_Steps"
+        Must Self.Decay_Rate >= 0.0 and Self.Decay_Rate <= 1.0 Else "Decay_Rate_Out_Of_Range"
+
+        // Pure multiplicative decay loop (avoids non-core Number.Pow dependency)
+        Base   := 1.0 - Self.Decay_Rate
+        Factor := 1.0
+        Steps.Times {
+            Factor = Factor * Base
+        }
+
+        Self.Current_Tick = Self.Current_Tick + Steps
+
+        Next_Working := []
+        Self.Working_Slots.Each(Slot) {
+            If not Slot.Pinned {
+                Next_Sal := Slot.Salience * Factor
+                If Next_Sal < 0.0 { Next_Sal = 0.0 }
+                Slot.Salience = Next_Sal
+            }
+            If Slot.Pinned or Slot.Salience >= Self.Eviction_Threshold {
+                Next_Working = Next_Working.Append(Slot)
+            }
+        }
+        Self.Working_Slots = Next_Working
+
+        Self.Semantic_Facts.Each(Fact) {
+            If not Fact.Pinned {
+                Next_Sal := Fact.Salience * Factor
+                If Next_Sal < 0.0 { Next_Sal = 0.0 }
+                Fact.Salience = Next_Sal
+            }
+        }
+
+        Self
+    }
+
+    Relation Memory_Bank.Consolidate(Min_Salience: Number? = Null) -> Consolidation_Report : Write {
+        "Promote qualifying Working_Slots into immutable Episodic_Record entries and trim Working_Slots toward Working_Capacity"
+        Contract = [
+            "Items with Provenance == Inferred_Proposal MUST NOT be promoted to Episodic_Log",
+            "Promoted Episodic_Records preserve original Source_Ref and Emotional_Val",
+            "Pinned Working_Slots are retained in Working_Slots even after consolidation"
+        ]
+
+        Threshold := If Min_Salience != Null { Min_Salience } Else { Self.Consolidation_Threshold }
+        Must Threshold >= 0.0 and Threshold <= 1.0 Else "Threshold_Out_Of_Range"
+
+        Self.Current_Tick = Self.Current_Tick + 1
+        Promoted := 0
+        Evicted  := 0
+        Kept     := []
+
+        Self.Working_Slots.Each(Slot) {
+            Can_Promote := Slot.Salience >= Threshold and Slot.Provenance != "Inferred_Proposal"
+            If Can_Promote {
+                Refs := If Slot.Source_Ref != Null { [Slot.Source_Ref] } Else { [] }
+                Ep := Episodic_Record.New(
+                    Episode_ID    = "ep-" + Slot.Slot_ID,
+                    Summary       = Slot.Content,
+                    Tags          = Slot.Tags,
+                    Provenance    = "Consolidated",
+                    Source_Refs   = Refs,
+                    Salience      = Slot.Salience,
+                    Emotional_Val = Slot.Emotional_Val,
+                    Recorded_Tick = Self.Current_Tick
+                )
+                Self.Episodic_Log = Self.Episodic_Log.Append(Ep)
+                Promoted = Promoted + 1
+
+                If Slot.Pinned {
+                    Kept = Kept.Append(Slot)
+                } Else {
+                    Evicted = Evicted + 1
+                }
+            } Else {
+                Kept = Kept.Append(Slot)
+            }
+        }
+
+        // Enforce Working_Capacity by evicting lowest-salience unpinned slots if still over limit
+        While Kept.Length() > Self.Working_Capacity {
+            Lowest_ID    := Null
+            Lowest_Score := 2.0
+            Kept.Each(Slot) {
+                If (not Slot.Pinned) and Slot.Salience < Lowest_Score {
+                    Lowest_Score = Slot.Salience
+                    Lowest_ID    = Slot.Slot_ID
+                }
+            }
+            If Lowest_ID == Null {
+                Break
+            }
+            Trimmed := []
+            Kept.Each(Slot) {
+                If Slot.Slot_ID == Lowest_ID {
+                    Evicted = Evicted + 1
+                } Else {
+                    Trimmed = Trimmed.Append(Slot)
+                }
+            }
+            Kept = Trimmed
+        }
+
+        Self.Working_Slots = Kept
+
+        Consolidation_Report.New(
+            Promoted_Episodes = Promoted,
+            Extracted_Facts   = 0,
+            Evicted_Slots     = Evicted,
+            Remaining_Working = Self.Working_Slots.Length(),
+            Consolidated_Tick = Self.Current_Tick
+        )
+    }
+
+    Relation Memory_Bank.Retrieve(
+        Cue                : Text,
+        Limit              : Number     = 5,
+        Min_Salience       : Number     = 0.15,
+        Allowed_Provenance : List<Text> = ["Observed", "User_Stated", "Consolidated", "External_Imported"]
+    ) -> Recall_Result : Read, Write {
+        "Retrieve up to Limit provenance-filtered memories matching Cue across Working, Episodic, and Semantic stores"
+        Contract = [
+            "Limit MUST be bounded in [1, 25] to protect LLM prompt budgets",
+            "By default, excludes Inferred_Proposal so speculative guesses are not recalled as memories",
+            "Accessing a Working_Slot refreshes its Access_Count and Last_Accessed tick",
+            "Never fabricates missing entries; returns empty hit lists when no match exists"
+        ]
+
+        Must Cue.Trim().Length() > 0 Else "Empty_Recall_Cue"
+        Must Limit >= 1 and Limit <= 25 Else "Invalid_Recall_Limit"
+
+        Needle := Cue.Trim().Lower()
+        W_Hits := []
+        E_Hits := []
+        S_Hits := []
+        Count  := 0
+
+        // 1. Search Working_Slots
+        Self.Working_Slots.Each(Slot) {
+            If Count < Limit and Slot.Salience >= Min_Salience and Allowed_Provenance.Contains(Slot.Provenance) {
+                If Slot.Content.Lower().Contains(Needle) or Slot.Tags.Contains(Cue) or Slot.Tags.Contains(Needle) {
+                    Slot.Last_Accessed = Self.Current_Tick
+                    Slot.Access_Count  = Slot.Access_Count + 1
+                    W_Hits = W_Hits.Append(Slot)
+                    Count  = Count + 1
+                }
+            }
+        }
+
+        // 2. Search Semantic_Facts
+        Self.Semantic_Facts.Each(Fact) {
+            If Count < Limit and Fact.Salience >= Min_Salience and Allowed_Provenance.Contains(Fact.Provenance) {
+                If Fact.Subject.Lower().Contains(Needle) or Fact.Predicate.Lower().Contains(Needle) {
+                    S_Hits = S_Hits.Append(Fact)
+                    Count  = Count + 1
+                }
+            }
+        }
+
+        // 3. Search Episodic_Log (Read_Only)
+        Self.Episodic_Log.Each(Ep) {
+            If Count < Limit and (not Ep.Archived) and Ep.Salience >= Min_Salience and Allowed_Provenance.Contains(Ep.Provenance) {
+                If Ep.Summary.Lower().Contains(Needle) or Ep.Tags.Contains(Cue) or Ep.Tags.Contains(Needle) {
+                    E_Hits = E_Hits.Append(Ep)
+                    Count  = Count + 1
+                }
+            }
+        }
+
+        Recall_Result.New(
+            Query_Cue        = Cue.Trim(),
+            Working_Hits     = W_Hits,
+            Episodic_Hits    = E_Hits,
+            Semantic_Hits    = S_Hits,
+            Total_Returned   = Count,
+            Conflict_Markers = Self.Open_Conflicts
+        )
+    }
+
+    Relation Memory_Bank.Inspect() -> Record : Read {
+        "Compact Observatory telemetry summary of working, episodic, semantic, and conflict counts"
+        (
+            Working_Count  = Self.Working_Slots.Length(),
+            Working_Cap    = Self.Working_Capacity,
+            Episodic_Count = Self.Episodic_Log.Length(),
+            Fact_Count     = Self.Semantic_Facts.Length(),
+            Conflict_Count = Self.Open_Conflicts.Length(),
+            Current_Tick   = Self.Current_Tick
+        )
+    }
+}

@@ -1,0 +1,164 @@
+// @uypo-kind: dictionary
+Dictionary Test_Harness {
+    "Run ordered native regression cases and distinguish an expected stall from a failed assertion."
+    Version = "1.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [Fixture, Assertion, Expected_Stall, Test_Case, Case_Result, Suite_Report, Test_Suite,
+        Default_Test_Suite, Assert_Eq, Assert_True, Expect_Stall, Expect_Productive_Stall]
+
+    Boundary {
+        Models = "In-process test execution with explicit checks and optional per-case setup"
+        Does_Not_Grant = ["Automatic_Rollback", "Background_Execution", "Productive_Stall_Resolution"]
+    }
+
+    Structure Fixture : Read_Only {
+        Fixture_ID: Text
+        Setup_Logic: Logic
+    }
+
+    Structure Assertion : Read_Only {
+        Label: Text
+        Passed: Boolean
+        Expected: Any
+        Actual: Any
+    }
+
+    Structure Expected_Stall : Read_Only {
+        Label: Text
+        Matched: Boolean
+        Expected_Reason: Text
+        Expected_Source: Text? = Null
+        Actual_Reason: Text? = Null
+        Actual_Source: Text? = Null
+    }
+
+    Structure Test_Case : Read_Only {
+        Case_ID: Text
+        Title: Text
+        Body: Logic
+        Fixture_ID: Text? = Null
+    }
+
+    Structure Case_Result : Read_Only {
+        Case_ID: Text
+        Title: Text
+        Status: Text
+        Checks: List<Any> = []
+        Error_Detail: Text = ""
+    }
+
+    Structure Suite_Report : Read_Only {
+        Suite_Name: Text
+        Total_Cases: Number
+        Passed_Count: Number
+        Failed_Count: Number
+        Stall_Errors: Number
+        All_Passed: Boolean
+        Results: List<Case_Result> = []
+    }
+
+    Structure Test_Suite {
+        Name: Text
+        Description: Text = ""
+        Fixtures: List<Fixture> = []
+        Cases: List<Test_Case> = []
+        Stop_On_Failure: Boolean = False
+        Last_Report: Suite_Report? = Null
+    }
+
+    Function Default_Test_Suite(Name: Text, Description: Text = "") -> Test_Suite : Pure {
+        Must Name.Trim() != "" Else "Empty_Suite_Name"
+        Test_Suite.New(Name, Description)
+    }
+
+    Function Assert_Eq(Actual: Any, Expected: Any, Label: Text = "Assert_Eq") -> Assertion : Pure {
+        Assertion.New(Label, Actual == Expected, Expected, Actual)
+    }
+
+    Function Assert_True(Condition: Boolean, Label: Text = "Assert_True") -> Assertion : Pure {
+        Assert_Eq(Condition, True, Label)
+    }
+
+    // Keep a Return in a Logic block local to its invocation.
+    Function Run_Block(Body: Logic, Input: Any = Null) -> Any : Write {
+        Body.Run(It = Input)
+    }
+
+    Function Expect_Stall(Target: Logic, Expected_Reason: Text, Expected_Source: Text? = Null,
+        Label: Text = "Expect_Stall") -> Expected_Stall : Write {
+        Must Expected_Reason.Trim() != "" Else "Empty_Expected_Reason"
+        Actual := Try { Run_Block(Target) } On_Stall { It }
+        If not Actual.Is(-> Stall) {
+            Return Expected_Stall.New(Label, False, Expected_Reason, Expected_Source)
+        }
+        Matched := Actual.Reason == Expected_Reason and (Expected_Source == Null or Expected_Source == Actual.Source)
+        Expected_Stall.New(Label, Matched, Expected_Reason, Expected_Source, Actual.Reason, Actual.Source)
+    }
+
+    Function Expect_Productive_Stall(Value: Any, Expected_Reason: Text,
+        Label: Text = "Expect_Productive_Stall") -> Assertion : Pure {
+        Actual := If Value.Is(-> Productive_Stall) { Value.Reason } Else { Null }
+        Assertion.New(Label, Value.Is(-> Productive_Stall) and Actual == Expected_Reason, Expected_Reason, Actual)
+    }
+
+    Relation Test_Suite.Add_Fixture(Item: Fixture) -> Test_Suite : Write {
+        Must Item.Is(Fixture) and Item.Fixture_ID.Trim() != "" and Type_Of(Item.Setup_Logic) == "Logic" Else "Invalid_Fixture"
+        ID := Item.Fixture_ID
+        Must not Self.Fixtures.Any(F => F.Fixture_ID == ID) Else "Duplicate_Fixture"
+        Self.Fixtures = Self.Fixtures.Append(Item)
+        Self
+    }
+
+    Relation Test_Suite.Add_Case(Item: Test_Case) -> Test_Suite : Write {
+        Must Item.Is(Test_Case) and Item.Case_ID.Trim() != "" and Type_Of(Item.Body) == "Logic" Else "Invalid_Test_Case"
+        ID := Item.Case_ID
+        Must not Self.Cases.Any(C => C.Case_ID == ID) Else "Duplicate_Case"
+        Self.Cases = Self.Cases.Append(Item)
+        Self
+    }
+
+    Function Passed(Check: Any) -> Boolean : Pure {
+        If Check.Is(Assertion) { Return Check.Passed == True }
+        If Check.Is(Expected_Stall) { Return Check.Matched == True }
+        False
+    }
+
+    Function Run_Case(Case: Test_Case, Fixtures: List<Fixture>) -> Case_Result : Write {
+        Try {
+            Input := Null
+            If Case.Fixture_ID != Null {
+                Setup := Fixtures.Find(F => F.Fixture_ID == Case.Fixture_ID)
+                Must Setup != Null Else "Unknown_Fixture"
+                Input = Run_Block(Setup.Setup_Logic)
+                If Input.Is(-> Stall) { Must False Else Input }
+                Must not Input.Is(-> Productive_Stall) Else "Unresolved_Fixture"
+            }
+            Result := Run_Block(Case.Body, Input)
+            If Result.Is(-> Stall) { Must False Else Result }
+            Checks := If Type_Of(Result) == "List" { Result } Else { [Result] }
+            OK := not Checks.Is_Empty() and Checks.All(C => Passed(C))
+            Status := If OK { "Passed" } Else { "Failed" }
+            Case_Result.New(Case.Case_ID, Case.Title, Status, Checks)
+        } On_Stall {
+            Case_Result.New(Case.Case_ID, Case.Title, "Unexpected_Stall", Error_Detail = It.Reason + " at " + It.Source)
+        }
+    }
+
+    Relation Test_Suite.Run_Suite() -> Suite_Report : Write {
+        Results := []
+        Self.Cases.Each(Case) {
+            Outcome := Run_Case(Case, Self.Fixtures)
+            Results = Results.Append(Outcome)
+            If Self.Stop_On_Failure and Outcome.Status != "Passed" { Break }
+        }
+        Total := Results.Length()
+        Successes := Results.Filter(R => R.Status == "Passed").Length()
+        Errors := Results.Filter(R => R.Status == "Unexpected_Stall").Length()
+        Self.Last_Report = Suite_Report.New(Self.Name, Total, Successes, Total - Successes,
+            Errors, Total > 0 and Successes == Total, Results)
+        Self.Last_Report
+    }
+}

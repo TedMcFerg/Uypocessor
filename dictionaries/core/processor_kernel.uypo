@@ -1,0 +1,140 @@
+// @uypo-kind: dictionary
+Import Computer_Basics@"1.0.0" as Basics
+Import Attention_Router@"1.0.0" as Attention
+
+Dictionary Processor_Kernel {
+    "Plan a FIFO work loop using three confidence bands and a bounded attention window."
+    Version = "0.1.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = ["Computer_Basics@1.0.0", "Attention_Router@1.0.0"]
+    Requires = []
+    Exports = [Confidence_Gate, Work_Chunk, Action_Receipt, Processor_State,
+        Default_Processor, Classify, Evaluate_Chunk]
+
+    Boundary {
+        Models = "In-memory routing decisions, explicit feedback passes and local dictionary focus"
+        Does_Not_Grant = ["Code_Execution", "Proposal_Acceptance", "LLM_Access", "Focus_Override"]
+    }
+
+    Structure Confidence_Gate : Read_Only {
+        High_Threshold: Number = 0.80
+        Medium_Threshold: Number = 0.45
+        Max_Feedback_Passes: Number = 4
+    }
+
+    Structure Work_Chunk : Read_Only {
+        Chunk_ID: Text
+        Raw_Content: Text
+        Confidence: Number
+        Risk_Level: Text = "low"
+        Pass_Count: Number = 0
+    }
+
+    Structure Action_Receipt : Read_Only {
+        Chunk_ID: Text
+        Band_Label: Text
+        Decision: Text
+        Pass_Count: Number
+        Tick: Number
+    }
+
+    Structure Processor_State {
+        Gate: Confidence_Gate = Confidence_Gate.New()
+        Buffer: Basics.Queue = Basics.Queue.New()
+        Attention_Window: Attention.Attention_Window = Attention.Default_Attention_Window()
+        Open_Stalls: List<Record> = []
+        Last_Action: Action_Receipt? = Null
+        Total_Ticks: Number = 0
+    }
+
+    Function Default_Processor(Token_Budget: Number = 2000) -> Processor_State : Pure {
+        Processor_State.New(Attention_Window = Attention.Default_Attention_Window(Token_Budget))
+    }
+
+    Function Check_Gate(Gate: Confidence_Gate) -> Boolean : Pure {
+        Must Gate.Is(Confidence_Gate) Else "Invalid_Gate"
+        Must Type_Of(Gate.High_Threshold) == "Number" and Type_Of(Gate.Medium_Threshold) == "Number" Else "Invalid_Thresholds"
+        Must Gate.Medium_Threshold >= 0 and Gate.Medium_Threshold < Gate.High_Threshold and Gate.High_Threshold <= 1 Else "Invalid_Thresholds"
+        Limit := Gate.Max_Feedback_Passes
+        Must Type_Of(Limit) == "Number" and Limit >= 0 and Limit % 1 == 0 Else "Invalid_Pass_Limit"
+        True
+    }
+
+    // Advisory routing policy. The host still owns approval.
+    Function Classify(Confidence: Number, Risk_Level: Text = "low", Gate: Confidence_Gate = Confidence_Gate.New()) -> Record : Pure {
+        Check_Gate(Gate)
+        Must Type_Of(Confidence) == "Number" and Confidence >= 0 and Confidence <= 1 Else "Confidence_Out_Of_Range"
+        Risk := Risk_Level.Trim().Lower()
+        Must ["low", "medium", "high", "structural", "critical"].Contains(Risk) Else "Unknown_Risk"
+        Sensitive := ["high", "structural", "critical"].Contains(Risk)
+        If Confidence >= Gate.High_Threshold {
+            Return (Band_Label = "high", Decision = If Sensitive { "queue_proposal" } Else { "auto_commit" })
+        }
+        If Confidence >= Gate.Medium_Threshold {
+            Return (Band_Label = "medium", Decision = If Sensitive { "queue_proposal" } Else { "soft_disambiguate" })
+        }
+        (Band_Label = "low", Decision = If Sensitive { "hard_hold" } Else { "productive_stall" })
+    }
+
+    Relation Processor_State.Focus_Dictionary(Name: Text, Token_Cost: Number = 120) -> List<Text> : Write {
+        Must Workspace.Bindings().Get(Name) == "UypoModule" Else "Dictionary_Not_Loaded"
+        Window := Self.Attention_Window
+        Must Type_Of(Token_Cost) == "Number" and Token_Cost > 0 and Token_Cost <= Window.Token_Budget Else "Invalid_Token_Cost"
+        Transaction {
+            Window.Shift_Focus(Name, Target_Kind = "Dictionary", Token_Cost = Token_Cost)
+            Window.Prune(Apply_Decay = False)
+            Must Window.Entries.Any(E => E.Symbol_Name == Name) Else "Focus_Over_Budget"
+            Window.Export_By_Kind("Dictionary")
+        }
+    }
+
+    Function Route(Chunk: Work_Chunk, Gate: Confidence_Gate) -> Record : Pure {
+        Must Chunk.Is(Work_Chunk) Else "Invalid_Chunk"
+        Must Chunk.Chunk_ID.Trim() != "" and Chunk.Raw_Content.Trim() != "" Else "Incomplete_Chunk"
+        Must Type_Of(Chunk.Pass_Count) == "Number" and Chunk.Pass_Count % 1 == 0 and Chunk.Pass_Count >= 0 Else "Invalid_Pass_Count"
+        Policy := Classify(Chunk.Confidence, Chunk.Risk_Level, Gate)
+        Must Chunk.Pass_Count <= Gate.Max_Feedback_Passes Else "Feedback_Limit"
+        Policy
+    }
+
+    Relation Processor_State.Enqueue(Chunk: Work_Chunk) -> Number : Write {
+        Route(Chunk, Self.Gate)
+        Must not Self.Buffer.Items.Any(C => C.Chunk_ID == Chunk.Chunk_ID) Else "Duplicate_Chunk_ID"
+        Must not Self.Open_Stalls.Any(P => P.Chunk.Chunk_ID == Chunk.Chunk_ID) Else "Chunk_Parked"
+        Self.Buffer.Enqueue(Chunk)
+        Self.Buffer.Items.Length()
+    }
+
+    // Resume the stored chunk, preserving its risk and cumulative pass count.
+    Relation Processor_State.Revisit(Chunk_ID: Text, Confidence: Number) -> Number : Write {
+        Parked := Self.Open_Stalls.Find(P => P.Chunk.Chunk_ID == Chunk_ID)
+        Must Parked != Null Else "Chunk_Not_Parked"
+        Chunk := Parked.Chunk
+        Must Chunk.Pass_Count < Self.Gate.Max_Feedback_Passes Else "Feedback_Limit"
+        Next := Work_Chunk.New(Chunk_ID, Chunk.Raw_Content, Confidence, Chunk.Risk_Level, Chunk.Pass_Count + 1)
+        Route(Next, Self.Gate)
+        Must not Self.Buffer.Items.Any(C => C.Chunk_ID == Chunk_ID) Else "Duplicate_Chunk_ID"
+        Self.Buffer.Enqueue(Next)
+        Self.Open_Stalls = Self.Open_Stalls.Filter(P => P.Chunk.Chunk_ID != Chunk_ID)
+        Self.Buffer.Items.Length()
+    }
+
+    Function Evaluate_Chunk(State: Processor_State, Chunk: Work_Chunk) -> Action_Receipt : Write {
+        Policy := Route(Chunk, State.Gate)
+        Must not State.Open_Stalls.Any(P => P.Chunk.Chunk_ID == Chunk.Chunk_ID) Else "Chunk_Parked"
+        If Policy.Decision == "productive_stall" or Policy.Decision == "hard_hold" {
+            Marker := Productive_Stall(Reason = Policy.Decision, Yield = Chunk.Chunk_ID + " / " + Chunk.Raw_Content)
+            State.Open_Stalls = State.Open_Stalls.Append((Chunk = Chunk, Marker = Marker))
+        }
+        State.Total_Ticks = State.Total_Ticks + 1
+        State.Last_Action = Action_Receipt.New(Chunk.Chunk_ID, Policy.Band_Label, Policy.Decision, Chunk.Pass_Count, State.Total_Ticks)
+        State.Last_Action
+    }
+
+    Relation Processor_State.Step() -> Action_Receipt : Write {
+        Result := Evaluate_Chunk(Self, Self.Buffer.Peek())
+        Self.Buffer.Dequeue()
+        Result
+    }
+}

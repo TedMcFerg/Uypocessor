@@ -1,0 +1,218 @@
+// @uypo-kind: dictionary
+Dictionary Evidence_And_Inquiry {
+    "Track why a claim is warranted, what challenges it and what would refute it."
+    Version = "1.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [
+        Source_Artifact, Evidence_Link, Falsifier, Claim, Audit_Report, Contradiction_Set,
+        Inquiry_Ledger, Default_Inquiry_Ledger, Valid_Inference_Types, Valid_Claim_Statuses
+    ]
+
+    Boundary {
+        Models = "Explicit provenance, warrants, counterevidence and falsification"
+        Does_Not_Grant = ["Automatic_Verification", "Source_Authenticity", "Silent_Conflict_Resolution"]
+    }
+
+    Structure Source_Artifact : Read_Only {
+        Artifact_ID: Text
+        Title: Text
+        Origin_Kind: Text
+        Location_Ref: Text? = Null
+        Content_Hash: Text? = Null
+        Notes: Text = ""
+    }
+
+    Structure Evidence_Link : Read_Only {
+        Link_ID: Text
+        Claim_ID: Text
+        Source: Source_Artifact
+        Polarity: Text
+        Inference_Type: Text
+        Warrant: Text
+        Strength: Number
+        Verified: Boolean
+    }
+
+    Structure Falsifier : Read_Only {
+        Falsifier_ID: Text
+        Condition: Text
+        Observable_Test: Text = ""
+        Triggered: Boolean = False
+        Triggered_By: Text? = Null
+    }
+
+    Structure Claim {
+        Claim_ID: Text
+        Statement: Text
+        Status: Text = "Proposed"
+        Support_Links: List<Evidence_Link> = []
+        Challenge_Links: List<Evidence_Link> = []
+        Falsifiers: List<Falsifier> = []
+    }
+
+    Structure Audit_Report : Read_Only {
+        Claim_ID: Text
+        Passed: Boolean
+        Resulting_Status: Text
+        Verified_Supports: Number
+        Verified_Challenges: Number
+        Unverified: Number
+    }
+
+    Structure Contradiction_Set : Read_Only {
+        Set_ID: Text
+        Claim_IDs: List<Text> = []
+        Tension_Summary: Text
+        Marker: Productive_Stall
+    }
+
+    Structure Inquiry_Ledger {
+        Label: Text = "Default_Inquiry"
+        Sources: List<Source_Artifact> = []
+        Claims: List<Claim> = []
+        Contradictions: List<Contradiction_Set> = []
+    }
+
+    Function Default_Inquiry_Ledger(Label: Text = "Default_Inquiry") -> Inquiry_Ledger : Pure {
+        Inquiry_Ledger.New(Label = Label)
+    }
+
+    Function Valid_Inference_Types() -> List<Text> : Pure {
+        ["Direct_Observation", "Deductive", "Inductive", "Abductive", "Analogy"]
+    }
+
+    Function Valid_Claim_Statuses() -> List<Text> : Pure {
+        ["Proposed", "Supported", "Contested", "Refuted", "Suspended"]
+    }
+
+    Function Check_Source(Source: Source_Artifact) -> Boolean : Pure {
+        Must Source.Is(Source_Artifact) Else "Invalid_Source"
+        Must Source.Artifact_ID.Trim() != "" and Source.Title.Trim() != "" Else "Incomplete_Source"
+        Must Source.Origin_Kind.Trim() != "" Else "Missing_Origin"
+        True
+    }
+
+    Function Check_Evidence(ID: Text, S: Source_Artifact, Warrant: Text, Kind: Text,
+        Strength: Number, Verified: Boolean) -> Boolean : Pure {
+        Check_Source(S)
+        Must ID.Trim() != "" Else "Missing_Link_ID"
+        Must Warrant.Trim() != "" Else "Missing_Warrant"
+        Must Valid_Inference_Types().Contains(Kind) Else "Invalid_Inference_Type"
+        Must Type_Of(Strength) == "Number" and Strength >= 0 and Strength <= 1 Else "Strength_Out_Of_Range"
+        Must Type_Of(Verified) == "Boolean" Else "Invalid_Verification"
+        True
+    }
+
+    Function Make_Link(C: Claim, ID: Text, S: Source_Artifact, Polarity: Text, Warrant: Text,
+        Kind: Text, Strength: Number, Verified: Boolean) -> Evidence_Link : Pure {
+        Check_Evidence(ID, S, Warrant, Kind, Strength, Verified)
+        Must not C.Support_Links.Concat(C.Challenge_Links).Any(L => L.Link_ID == ID) Else "Duplicate_Link_ID"
+        Evidence_Link.New(ID, C.Claim_ID, S, Polarity, Kind, Warrant, Strength, Verified)
+    }
+
+    // Recheck direct .New(...) input as well as links attached through relations.
+    Function Check_Links(ID: Text, Links: List<Evidence_Link>, Polarity: Text) -> Boolean : Pure {
+        Links.Each(L) {
+            Must L.Is(Evidence_Link) and L.Claim_ID == ID and L.Polarity == Polarity Else "Mismatched_Link"
+            Check_Evidence(L.Link_ID, L.Source, L.Warrant, L.Inference_Type, L.Strength, L.Verified)
+        }
+        True
+    }
+
+    Relation Claim.Support(Link_ID: Text, Source: Source_Artifact, Warrant: Text,
+        Inference_Type: Text = "Direct_Observation", Strength: Number = 0.75, Verified: Boolean = False) -> Evidence_Link : Write {
+        Link := Make_Link(Self, Link_ID, Source, "Supports", Warrant, Inference_Type, Strength, Verified)
+        Self.Support_Links = Self.Support_Links.Append(Link)
+        Link
+    }
+
+    Relation Claim.Challenge(Link_ID: Text, Source: Source_Artifact, Warrant: Text,
+        Inference_Type: Text = "Direct_Observation", Strength: Number = 0.75, Verified: Boolean = False) -> Evidence_Link : Write {
+        Link := Make_Link(Self, Link_ID, Source, "Challenges", Warrant, Inference_Type, Strength, Verified)
+        Self.Challenge_Links = Self.Challenge_Links.Append(Link)
+        If Verified and Self.Status != "Refuted" { Self.Status = "Contested" }
+        Link
+    }
+
+    Relation Claim.Add_Falsifier(Item: Falsifier) -> Claim : Write {
+        Must Item.Is(Falsifier) and Item.Falsifier_ID.Trim() != "" and Item.Condition.Trim() != "" Else "Invalid_Falsifier"
+        ID := Item.Falsifier_ID
+        Must not Self.Falsifiers.Any(F => F.Falsifier_ID == ID) Else "Duplicate_Falsifier_ID"
+        If Item.Triggered {
+            Must Item.Triggered_By != Null and Item.Triggered_By.Trim() != "" Else "Missing_Falsifier_Source"
+            Self.Status = "Refuted"
+        }
+        Self.Falsifiers = Self.Falsifiers.Append(Item)
+        Self
+    }
+
+    // A failed audit deliberately leaves its status visible to the caller.
+    Relation Claim.Audit_Chain(Require_Falsifier: Boolean = False) -> Audit_Report : Write {
+        If Self.Falsifiers.Any(F => F.Triggered) {
+            Self.Status = "Refuted"
+            Must False Else "Falsifier_Triggered"
+        }
+        If Require_Falsifier and Self.Falsifiers.Is_Empty() {
+            Self.Status = "Suspended"
+            Must False Else "Missing_Falsifier"
+        }
+        Check_Links(Self.Claim_ID, Self.Support_Links, "Supports")
+        Check_Links(Self.Claim_ID, Self.Challenge_Links, "Challenges")
+        IDs := Self.Support_Links.Concat(Self.Challenge_Links).Map(L => L.Link_ID)
+        Must IDs.Length() == IDs.Unique().Length() Else "Duplicate_Link_ID"
+        For_Count := Self.Support_Links.Filter(L => L.Verified).Length()
+        Against_Count := Self.Challenge_Links.Filter(L => L.Verified).Length()
+        If For_Count == 0 {
+            Self.Status = "Suspended"
+            Must False Else "Unsupported_Leap"
+        }
+        Self.Status = If Against_Count > 0 { "Contested" } Else { "Supported" }
+        Total := Self.Support_Links.Length() + Self.Challenge_Links.Length()
+        Audit_Report.New(Self.Claim_ID, Against_Count == 0, Self.Status, For_Count, Against_Count,
+            Total - For_Count - Against_Count)
+    }
+
+    Relation Inquiry_Ledger.Register_Source(Item: Source_Artifact) -> Source_Artifact : Write {
+        Check_Source(Item)
+        ID := Item.Artifact_ID
+        Must not Self.Sources.Any(S => S.Artifact_ID == ID) Else "Duplicate_Source_ID"
+        Self.Sources = Self.Sources.Append(Item)
+        Item
+    }
+
+    Relation Inquiry_Ledger.Register_Claim(Item: Claim) -> Claim : Write {
+        Must Item.Is(Claim) and Item.Claim_ID.Trim() != "" and Item.Statement.Trim() != "" Else "Invalid_Claim"
+        ID := Item.Claim_ID
+        Must not Self.Claims.Any(C => C.Claim_ID == ID) Else "Duplicate_Claim_ID"
+        Self.Claims = Self.Claims.Append(Item)
+        Item
+    }
+
+    // A matching string ID alone cannot substitute another artifact for the one registered.
+    Relation Inquiry_Ledger.Audit_Claim(Claim_ID: Text, Require_Falsifier: Boolean = False) -> Audit_Report : Write {
+        C := Self.Claims.Find(Entry => Entry.Claim_ID == Claim_ID)
+        Must C != Null Else "Unknown_Claim"
+        C.Support_Links.Concat(C.Challenge_Links).Each(Link) {
+            Must Self.Sources.Contains(Link.Source) Else "Unregistered_Source"
+        }
+        C.Falsifiers.Each(F) {
+            Must not F.Triggered or Self.Sources.Any(S => S.Artifact_ID == F.Triggered_By) Else "Unregistered_Source"
+        }
+        C.Audit_Chain(Require_Falsifier)
+    }
+
+    Relation Inquiry_Ledger.Record_Contradiction(Set_ID: Text, Claim_IDs: List<Text>, Tension_Summary: Text) -> Contradiction_Set : Write {
+        Must Set_ID.Trim() != "" and not Self.Contradictions.Any(C => C.Set_ID == Set_ID) Else "Invalid_Set_ID"
+        IDs := Claim_IDs.Unique()
+        Must IDs.Length() >= 2 Else "Need_At_Least_Two_Claims"
+        Must Tension_Summary.Trim() != "" Else "Empty_Tension_Summary"
+        IDs.Each(ID) { Must Self.Claims.Any(C => C.Claim_ID == ID) Else "Unknown_Claim" }
+        Marker := Productive_Stall(Reason = "Unresolved_Contradiction", Yield = Tension_Summary)
+        Entry := Contradiction_Set.New(Set_ID, IDs, Tension_Summary, Marker)
+        Self.Contradictions = Self.Contradictions.Append(Entry)
+        Entry
+    }
+}
