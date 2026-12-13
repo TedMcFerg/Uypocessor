@@ -513,7 +513,6 @@ class UypoProcessor:
 
         self._callables: dict[str, RelationDecl | FunctionDecl] = {}
         self._denied_boundaries: set[str] = set()
-        self._savepoint_depth = 0
         self._step_counter = 0
         self._emitted_outputs: list[Any] = []
 
@@ -767,7 +766,7 @@ class UypoProcessor:
             with self._db_lock:
                 rec_id = self.db.add_epistemic("Stall", "Active", diag)
                 self.db.log(self.db.next_tick(), None, "Parser", "PARSE_STALL", {"record_id": rec_id, **diag})
-                self.db.conn.commit()
+                self.db.commit()
             console.print(f"[red]Stall ({rec_id}):[/red] {diag['reason']} — {diag['detail']}")
             return []
 
@@ -876,7 +875,7 @@ class UypoProcessor:
                 err = _stall("Reparse_Failed", "Queued canonical source failed Lark re-parse.")
                 self.db.finish_queue_item(seq, "Stalled", err)
                 self.db.log(tick, seq, "Python_Strict", "STALL", err)
-                self.db.conn.commit()
+                self.db.commit()
                 return {"seq": seq, "status": "Stalled", "result": err, "silent": False, "emitted": []}
 
             item = parsed.ast.items[0]
@@ -887,12 +886,12 @@ class UypoProcessor:
                 rec_id = self.db.add_epistemic("Stall", "Active", result, source_seq=seq)
                 self.db.finish_queue_item(seq, "Stalled", result)
                 self.db.log(tick, seq, "Python_Strict", "STALL", {"record_id": rec_id, **result})
-                self.db.conn.commit()
+                self.db.commit()
                 return {"seq": seq, "status": "Stalled", "result": result, "silent": False, "emitted": emitted}
 
             self.db.finish_queue_item(seq, "Done", result)
             self.db.log(tick, seq, "Python_Strict", "COMMITTED", {"result": result})
-            self.db.conn.commit()
+            self.db.commit()
 
             is_action = isinstance(
                 item,
@@ -988,7 +987,7 @@ class UypoProcessor:
                     self.db.update_epistemic_status(effective_stall_id, "Resolved")
                     if self._active_chunk_stall_id == effective_stall_id:
                         self._active_chunk_stall_id = None
-                self.db.conn.commit()
+                self.db.commit()
             return {
                 "seq": seq,
                 "status": "Done",
@@ -1052,7 +1051,7 @@ class UypoProcessor:
                             "passive_sweep": False,
                         },
                     )
-                    self.db.conn.commit()
+                    self.db.commit()
                 return {"seq": seq, "status": "Done", "requeued_seq": re_seq, "silent": True, "emitted": []}
 
             return self._upsert_productive_stall(
@@ -1085,7 +1084,7 @@ class UypoProcessor:
                 prop_id = self.db.add_epistemic("Semantic_Proposal", "Pending", proposal_payload, source_seq=seq)
                 self.db.finish_queue_item(seq, "Waiting_Proposal", proposal_payload, proposal_id=prop_id)
                 self.db.log(tick, seq, "LLM_Semantic", "PROPOSAL_PENDING", {"proposal_id": prop_id, **proposal_payload})
-                self.db.conn.commit()
+                self.db.commit()
                 return {
                     "seq": seq,
                     "status": "Waiting_Proposal",
@@ -1120,7 +1119,7 @@ class UypoProcessor:
                     ast_dict=item.to_dict(),
                 )
                 enqueued_seqs.append(new_seq)
-            self.db.conn.commit()
+            self.db.commit()
 
         emitted = [assessment.emit_text] if assessment.emit_text else []
         return {
@@ -1182,7 +1181,7 @@ class UypoProcessor:
             self.db.set_binding("Last_Stall", ps_payload)
             self.db.finish_queue_item(seq, "Done", ps_payload)
             self.db.log(tick, seq, "LLM_Semantic", "PRODUCTIVE_STALL_HELD", ps_payload)
-            self.db.conn.commit()
+            self.db.commit()
 
             if not is_passive:
                 self._active_chunk_stall_id = rec_id
@@ -1327,7 +1326,7 @@ class UypoProcessor:
                 "PROPOSAL_REJECTED",
                 {"proposal_id": proposal_id},
             )
-            self.db.conn.commit()
+            self.db.commit()
         console.print(f"[yellow]Rejected {proposal_id}. Workspace untouched.[/yellow]")
 
     # -------------------------------------------------------------------------
@@ -1403,7 +1402,17 @@ class UypoProcessor:
             return budget
 
         if isinstance(node, ImportDecl):
-            return {"imported": ".".join(node.path), "version": node.version, "alias": node.alias}
+            name = ".".join(node.path)
+            versions = [r[0] for r in self.db.conn.execute(
+                "SELECT version FROM registry_modules WHERE module_name = ?", (name,)
+            )]
+            if not versions:
+                return _stall("Missing_Module", f"Load {name} before importing it.", source="Import")
+            if node.version is not None and node.version not in versions:
+                return _stall("Version_Mismatch", f"{name} has versions {versions}.", source="Import")
+            if node.alias or node.selective:
+                return _stall("Unsupported_Import", "Use the v6.1 processor for scoped imports.", source="Import")
+            return {"imported": name, "version": node.version, "alias": node.alias}
 
         if isinstance(node, DictionaryDecl):
             version = "0.0.0-draft"
@@ -1728,8 +1737,8 @@ class UypoProcessor:
             return val
 
         if isinstance(node, TransactionExpr):
-            self._savepoint_depth += 1
-            sp = f"uypo_sp_{self._savepoint_depth}"
+            self.db.savepoint_depth += 1
+            sp = f"uypo_sp_{self.db.savepoint_depth}"
             self.db.conn.execute(f"SAVEPOINT {sp}")
             try:
                 val = self._eval_block(node.body, seq, env)
@@ -1744,7 +1753,7 @@ class UypoProcessor:
                 self.db.conn.execute(f"RELEASE SAVEPOINT {sp}")
                 raise
             finally:
-                self._savepoint_depth -= 1
+                self.db.savepoint_depth -= 1
 
         if isinstance(node, TrailingBlockExpr):
             return self._eval_trailing_block(node, seq, env)
@@ -1920,7 +1929,7 @@ class UypoProcessor:
 
             if isinstance(node.callee.target, VarRef) and node.callee.target.name == "Host":
                 if method == "Emit":
-                    if self._savepoint_depth > 0:
+                    if self.db.savepoint_depth > 0:
                         return _stall("External_In_Transaction", "Host.Emit cannot run inside Transaction { ... }.")
                     evaluated = self._eval_args(node.args, seq, env)
                     if _is_stall(evaluated):
@@ -2120,7 +2129,7 @@ class UypoProcessor:
                 "UPDATE state_envelopes SET tombstoned = 1 WHERE instance_id = ?",
                 (target["instance_id"],),
             )
-            self.db.conn.commit()
+            self.db.commit()
             return None
 
         return _UNHANDLED

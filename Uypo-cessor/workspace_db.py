@@ -19,6 +19,7 @@ def _checksum(payload_json: str) -> str:
 
 class WorkspaceDB:
     def __init__(self, db_path: str = "workspace.db") -> None:
+        self.savepoint_depth = 0
         self.db_path = db_path
         self.conn = sqlite3.connect(db_path)
         self.conn.row_factory = sqlite3.Row
@@ -142,7 +143,12 @@ class WorkspaceDB:
             """
         )
         self.conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('tick', '0')")
-        self.conn.commit()
+        self.commit()
+
+    def commit(self) -> None:
+        """Leave explicit Transaction savepoints under the evaluator's control."""
+        if not self.savepoint_depth:
+            self.conn.commit()
 
     def current_tick(self) -> int:
         row = self.conn.execute("SELECT value FROM meta WHERE key = 'tick'").fetchone()
@@ -151,7 +157,7 @@ class WorkspaceDB:
     def next_tick(self) -> int:
         t = self.current_tick() + 1
         self.conn.execute("UPDATE meta SET value = ? WHERE key = 'tick'", (str(t),))
-        self.conn.commit()
+        self.commit()
         return t
 
     # --- FIFO Queue Operations ---
@@ -173,7 +179,7 @@ class WorkspaceDB:
         )
         seq = int(cur.lastrowid)
         self.log(tick, seq, route, "ENQUEUED", {"surface": surface, "source": raw_source[:120]})
-        self.conn.commit()
+        self.commit()
         return seq
 
     def claim_next_pending(self) -> sqlite3.Row | None:
@@ -187,7 +193,7 @@ class WorkspaceDB:
             "UPDATE instruction_queue SET status = 'Running' WHERE seq = ?",
             (row["seq"],),
         )
-        self.conn.commit()
+        self.commit()
         return row
 
     def finish_queue_item(
@@ -203,7 +209,7 @@ class WorkspaceDB:
                WHERE seq = ?""",
             (status, _canonical_json(result), proposal_id, seq),
         )
-        self.conn.commit()
+        self.commit()
 
     def list_queue(self, limit: int = 25) -> list[sqlite3.Row]:
         return self.conn.execute(
@@ -228,7 +234,7 @@ class WorkspaceDB:
                VALUES (?, ?, ?, ?, ?, ?)""",
             (module_name, version, sha, canonical_source, _canonical_json(ast_dict), tick),
         )
-        self.conn.commit()
+        self.commit()
 
     def save_structure(
         self,
@@ -256,7 +262,7 @@ class WorkspaceDB:
                 _canonical_json(fields),
             ),
         )
-        self.conn.commit()
+        self.commit()
 
     def get_structure(self, name: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM structures WHERE name = ?", (name,)).fetchone()
@@ -296,7 +302,7 @@ class WorkspaceDB:
                 tick,
             ),
         )
-        self.conn.commit()
+        self.commit()
         return inst_id
 
     def get_instance(self, instance_id: str) -> sqlite3.Row | None:
@@ -314,14 +320,14 @@ class WorkspaceDB:
                WHERE instance_id = ?""",
             (payload, _checksum(payload), tick, instance_id),
         )
-        self.conn.commit()
+        self.commit()
 
     def set_binding(self, name: str, value: Any) -> None:
         self.conn.execute(
             "INSERT OR REPLACE INTO bindings (name, value_json, updated_tick) VALUES (?, ?, ?)",
             (name, _canonical_json(value), self.current_tick()),
         )
-        self.conn.commit()
+        self.commit()
 
     def get_binding(self, name: str) -> tuple[bool, Any]:
         row = self.conn.execute("SELECT value_json FROM bindings WHERE name = ?", (name,)).fetchone()
@@ -354,7 +360,7 @@ class WorkspaceDB:
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (snap_id, instance_id, structure_name, label, payload, _checksum(payload), self.current_tick()),
         )
-        self.conn.commit()
+        self.commit()
         return snap_id
 
     def get_snapshot(self, snapshot_id: str) -> sqlite3.Row | None:
@@ -380,7 +386,7 @@ class WorkspaceDB:
                VALUES (?, ?, ?, ?, ?, ?)""",
             (rec_id, kind, status, source_seq, _canonical_json(payload), self.current_tick()),
         )
-        self.conn.commit()
+        self.commit()
         return rec_id
 
     def get_epistemic(self, record_id: str) -> sqlite3.Row | None:
@@ -394,7 +400,7 @@ class WorkspaceDB:
             "UPDATE epistemic_records SET status = ? WHERE record_id = ?",
             (status, record_id),
         )
-        self.conn.commit()
+        self.commit()
 
     def list_epistemic(self, kind: str | None = None, status: str | None = None) -> list[sqlite3.Row]:
         sql = "SELECT * FROM epistemic_records WHERE 1=1"
