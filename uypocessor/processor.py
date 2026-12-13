@@ -12,7 +12,7 @@ from .evaluator import (
     FunctionDef, StructureDef, UypoEvaluator, UypoModule, UypoStall, stable_ids, to_plain_data,
 )
 from .relation_discovery import Discovery
-from . import relation_generator, relation_validator
+from . import relation_generator, relation_reviewer, relation_validator
 from .relation_resolver import RelationResolver, Resolution
 from .uypo_loader import UypoLoader
 from .uypo_parser import DictionaryDecl, FunctionDecl, RelationDecl, StructureDecl, UypoParser
@@ -39,9 +39,12 @@ class Processor:
     """One local project per database. Discard a failed evaluation before the next turn."""
 
     def __init__(self, project=None, *, db=None, dictionary_paths=(), max_steps=50_000,
-                 language="6.1", mode="Strict"):
+                 language="6.1", mode="Strict",
+                 reviewer_identity: relation_reviewer.IdentityProvider | None = None):
         self.resolver = RelationResolver(language, mode)
         self._last_relation_miss: Result | None = None
+        self._reviewer_identity = reviewer_identity
+        self._review_receipt = None
         self.project = Path(project or ".").resolve()
         if not self.project.is_dir():
             raise ProjectError(f"Missing project directory {self.project}")
@@ -111,12 +114,25 @@ class Processor:
 
     def generate_relation(self, failure: Result, **contract) -> relation_generator.Candidate:
         """Produce an inert human or Ollama candidate for this processor's last missing call."""
+        self._review_receipt = None
         return relation_generator.generate_relation(self, failure, **contract)
 
     def validate_relation(self, candidate: relation_generator.Candidate, *, example, counterexample):
         """Check explicit fixtures in disposable replays, without accepting the draft."""
         return relation_validator.validate_relation(
             self, candidate, example=example, counterexample=counterexample)
+
+    def discard_relation_review(self):
+        """Forget the session trial and verdict without changing the program journal."""
+        self._review_receipt = None
+
+    def _remember_trial(self, candidate, trial):
+        relation_reviewer._remember(self, candidate, trial)
+
+    def review_relation(self, candidate: relation_generator.Candidate, trial: relation_validator.Trial,
+                        *, decision: str) -> relation_reviewer.ReviewResult:
+        """Make an explicit session decision. No declaration is installed."""
+        return relation_reviewer.review_relation(self, candidate, trial, decision=decision)
 
     def _preview_loader(self):
         """Rebuild from the journal. Only the read-only replay step uses the connection."""
@@ -211,6 +227,7 @@ class Processor:
     def execute(self, source, *, guided=False, preview=False, boot=False, expected_revision=None):
         """Run one atomic submission. A preview never commits or publishes output."""
         self._last_relation_miss = None
+        self._review_receipt = None
         parsed = self.parser.parse(source, mode="Guided" if guided else "Strict")
         if not parsed.ok:
             return Result(False, stall=parsed.stall.to_uypo_dict(), revision=self.revision)

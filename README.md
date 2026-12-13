@@ -67,6 +67,8 @@ If you want a reusable definition after reviewing those suggestions, [draft a re
 
 [Validate the draft](docs/relation_validator.md) with `:validate` or `Processor.validate_relation`. Supply two independent test cases. The validator runs them in disposable workspaces, checks for changes through aliases and repeats each test from the journal. A passing trial requests review. The original call stays unresolved.
 
+[Review a validated relation](docs/relation_reviewer.md) with `:review Accept` or `:review Reject`, or call `Processor.review_relation`. A decision applies to one candidate and trial in this session. Acceptance requests a separate installation step. The processor leaves the dictionary, journal and original call unchanged.
+
 ## Input and review
 
 - Files and batch expressions use strict Uypocode by default. The console and `--guided --eval` also accept precise English such as `What is Tank.Liters?`. Loose shorthand such as `Structure Table : legs=4, top=flat` produces a deferred sketch.

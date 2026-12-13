@@ -223,6 +223,7 @@ def _probe(processor, candidate, program, case, alternate=None):
 def validate_relation(processor: Processor, candidate: gen.Candidate, *, example: dict,
                       counterexample: dict) -> Trial:
     """Check a generated candidate against independent, explicit JSON fixtures."""
+    processor._review_receipt = None
     _verify(processor, candidate)
     parsed = processor.parser.parse(candidate.source, mode="Strict")
     decl, = parsed.program.statements
@@ -282,4 +283,5 @@ def validate_relation(processor: Processor, candidate: gen.Candidate, *, example
                   json.dumps(evidence, sort_keys=True, allow_nan=False, separators=(",", ":")))
     if not trial.verify_evidence(candidate):
         raise ValidationError("Inconsistent trial evidence.")
+    processor._remember_trial(candidate, trial)
     return trial

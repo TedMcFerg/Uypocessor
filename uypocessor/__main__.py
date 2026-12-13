@@ -74,6 +74,7 @@ HELP = """Enter Uypocode, precise English or a loose sketch. Use :run for a mult
 :ask <request>         Request a draft from local Ollama when configured
 :relation <json>       Draft one relation from the last v7 Open miss. Never executes it.
 :validate <json>       Check the last relation draft against example and counterexample fixtures
+:review Accept|Reject  Decide on the latest validation trial without installing it
 :accept                Apply only the current :ask draft
 :reject                Discard the current draft
 :quit                  Close this workspace"""
@@ -83,6 +84,7 @@ def console(proc, model=None):
     print(HELP)
     pending = None
     candidate = None
+    relation_trial = None
     while True:
         try:
             line = input(f"uypo[{proc.revision}]> ").strip()
@@ -91,6 +93,11 @@ def console(proc, model=None):
         if not line:
             continue
         command, _, arg = line.partition(" ")
+        if command in (":relation", ":validate", ":reject", ":ask"):
+            proc.discard_relation_review()
+            relation_trial = None
+        elif command in (":run", ":preview", ":use") or not command.startswith(":"):
+            relation_trial = None
         try:
             if command in (":quit", ":exit", ":q"):
                 return 0
@@ -112,14 +119,21 @@ def console(proc, model=None):
                 source, revision = pending
                 pending = None
                 display(proc.execute(source, expected_revision=revision))
+            elif command == ":review":
+                if relation_trial is None:
+                    raise ValueError("First validate the current relation with :validate.")
+                result = proc.review_relation(candidate, relation_trial, decision=arg)
+                print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+                if result.review is not None:
+                    relation_trial = None
             elif command == ":validate":
                 if candidate is None or proc.last_relation_miss is None:
                     raise ValueError("First request a relation draft with :relation.")
                 fixtures = json.loads(arg)
                 if not isinstance(fixtures, dict) or set(fixtures) != {"example", "counterexample"}:
                     raise ValueError("Expected example and counterexample fixtures.")
-                trial = proc.validate_relation(candidate, **fixtures)
-                print(json.dumps(trial.to_dict(), ensure_ascii=False, indent=2))
+                relation_trial = proc.validate_relation(candidate, **fixtures)
+                print(json.dumps(relation_trial.to_dict(), ensure_ascii=False, indent=2))
             elif command == ":relation":
                 candidate = None
                 pending = None  # A relation candidate never enters the legacy :accept path.

@@ -80,6 +80,6 @@ A helper with unsupported effects, default parameters, captured workspace values
 
 Each `check.to_dict()` matches the [v7 Check record](master_dictionary_v7.md). The trial ID changes on every validation. Each evidence ID binds the check kind to the digest of the trial record, including the candidate ID, fixtures, outcomes, observations and state hashes. `trial.verify_evidence(candidate)` checks record consistency. Keep the evidence private if the inputs or results are sensitive.
 
-A passing trial covers the supplied cases. It cannot establish correctness for every input, verify that the fixtures capture your intent, or authorize installation. The interpreter shares the Python process and is intended for trusted projects. Inspect generated code before validation. Any future installation step must independently verify evidence, reviewer identity, revision and context under lock.
+A passing trial covers the supplied cases. It cannot establish correctness for every input, verify that the fixtures capture your intent, or authorize installation. The interpreter shares the Python process and is intended for trusted projects. Inspect generated code before validation. Use [relation review](relation_reviewer.md) for an explicit decision. Any future installation step must independently verify evidence, reviewer identity, revision and context under lock.
 
 Run the [validator tests](../tests/test_relation_validator.py) with `python -m unittest discover -s tests -p test_relation_validator.py -v`.
