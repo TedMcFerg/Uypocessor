@@ -1,0 +1,81 @@
+// @uypo-kind: test
+// The checks and verdicts below are fixtures for the decision table.
+// test_v7_draft.py separately runs the declaration on actual reservoirs.
+Import Master_Dictionary@"7.0.0-draft.1" as M
+Import Test_Harness@"1.0.0" as T
+
+Request := M.Relation_Request.New(
+    Receiver_Type = "Irrigation.Reservoir", Member = "Can_Water",
+    Call_Source = "Tank.Can_Water(6, 3)", Intent = "Check supply without consuming water",
+    Example = "18 liters covers six beds at three liters each",
+    Counterexample = "17 liters does not cover the same six beds"
+)
+Source := "Relation Irrigation.Reservoir.Can_Water(Beds: Number, Per_Bed: Number) -> Boolean : Read { Self.Liters >= Garden.Required(Beds, Per_Bed) }"
+Draft := M.Candidate.New("d1", Request, Source, "Human", "Read", 4, "greenhouse")
+Checks := M.Required_Checks("Read").Map(K => M.Check.New("d1", "run-1", K, True, "evidence/" + K))
+Accepted := M.Review.New("d1", "run-1", "Accept", "test reviewer")
+Suite := T.Default_Test_Suite("Master Dictionary v7 draft")
+
+Suite.Add_Case(T.Test_Case.New("modes", "Unresolved calls and absent values take different paths", {
+    [T.Assert_Eq(M.Lookup_Outcome("Call", "Instance", "Absent"), "Missing_Relation"),
+        T.Assert_Eq(M.Lookup_Outcome("Member", "Instance", "Absent"), "Missing_Field"),
+        T.Assert_Eq(M.Lookup_Outcome("Call", "Instance", "Value"), "Type_Mismatch"),
+        T.Assert_Eq(M.Lookup_Outcome("Call", "Unknown", "Absent"), "Unknown_Receiver"),
+        T.Assert_Eq(M.Lookup_Outcome("Call", "Module", "Absent"), "Missing_Export"),
+        T.Assert_Eq(M.Route("Open", M.Lookup_Outcome("Call", "Record", "Absent")), "Propagate_Stall"),
+        T.Assert_Eq(M.Route("Strict", "Missing_Relation"), "Propagate_Stall"),
+        T.Assert_Eq(M.Route("Guided", "Missing_Relation"), "Suggest_Existing_Composition"),
+        T.Assert_Eq(M.Route("Open", "Missing_Relation"), "Request_Relation_Draft"),
+        T.Assert_Eq(M.Route("Open", "Missing_Field"), "Request_Clarification"),
+        T.Assert_Eq(M.Route("Open", "Unknown_Receiver"), "Request_Clarification"),
+        T.Assert_Eq(M.Route("Open", "Resolved"), "Evaluate"),
+        T.Expect_Stall({ M.Route("Automatic", "Missing_Relation") }, "Unknown_Mode"),
+        T.Expect_Stall({ M.Route("Open", "Unclassified") }, "Unknown_Observation")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("limits", "Inference cannot relax a known constraint", {
+    [T.Assert_Eq(M.Route("Open", "Precondition_Failed"), "Propagate_Stall"),
+        T.Assert_Eq(M.Route("Open", "Missing_Capability"), "Propagate_Stall"),
+        T.Assert_Eq(M.Route("Open", "Private_Symbol"), "Propagate_Stall"),
+        T.Assert_True(M.Effect_Allows("Read", "Pure")),
+        T.Assert_Eq(M.Effect_Allows("Pure", "Read"), False),
+        T.Assert_Eq(M.Effect_Allows("Write", "External"), False),
+        T.Assert_Eq(M.Effect_Allows("External", "Write"), False),
+        T.Expect_Stall({ M.Required_Checks("Write") }, "Unsupported_Draft_Effect"),
+        T.Assert_True(M.Required_Checks("Pure").Contains("Independent_Of_State"))]
+}))
+
+Suite.Add_Case(T.Test_Case.New("review", "Complete evidence requests a separate review", {
+    Reject := M.Review.New("d1", "run-1", "Reject", "test reviewer")
+    [T.Assert_Eq(M.Next_Step(Draft, [], 4, "greenhouse"), "Run_Checks"),
+        T.Assert_Eq(M.Next_Step(Draft, Checks.Slice(1), 4, "greenhouse", Accepted), "Run_Checks"),
+        T.Assert_Eq(M.Next_Step(Draft, Checks, 4, "greenhouse"), "Request_Review"),
+        T.Assert_Eq(M.Next_Step(Draft, Checks, 4, "greenhouse", Accepted), "Request_Installation"),
+        T.Assert_Eq(M.Next_Step(Draft, [], 4, "greenhouse", Reject), "Rejected")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("failure", "A failed trial or an effect escalation blocks advancement", {
+    Failed := M.Check.New("d1", "run-1", "No_Mutation", False, "changed liters")
+    Write_Draft := M.Candidate.New("d2", Request, Source, "Model", "Write", 4, "greenhouse")
+    [T.Assert_Eq(M.Next_Step(Draft, [Failed], 4, "greenhouse", Accepted), "Revise"),
+        T.Expect_Stall({ M.Next_Step(Write_Draft, [], 4, "greenhouse") }, "Effect_Exceeded")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("identity", "Edited code, duplicate evidence and stale context", {
+    Foreign := M.Check.New("d2", "run-1", "Example", True, "another trial")
+    Mixed := Checks.Slice(1).Append(M.Check.New("d1", "run-2", Checks.First().Kind, True, "another result"))
+    Other_Run := M.Review.New("d1", "run-2", "Accept", "test reviewer")
+    Wrong := M.Review.New("d2", "run-1", "Accept", "test reviewer")
+    [T.Assert_Eq(M.Next_Step(Draft, Checks, 5, "greenhouse", Accepted), "Stale"),
+        T.Assert_Eq(M.Next_Step(Draft, Checks, 4, "other project", Accepted), "Stale"),
+        T.Expect_Stall({ M.Next_Step(Draft, Mixed, 4, "greenhouse") }, "Mixed_Trials"),
+        T.Expect_Stall({ M.Next_Step(Draft, Checks, 4, "greenhouse", Other_Run) }, "Review_Mismatch"),
+        T.Expect_Stall({ M.Next_Step(Draft, [Foreign], 4, "greenhouse") }, "Evidence_Mismatch"),
+        T.Expect_Stall({ M.Next_Step(Draft, Checks.Append(Checks.First()), 4, "greenhouse") }, "Duplicate_Check"),
+        T.Expect_Stall({ M.Next_Step(Draft, Checks, 4, "greenhouse", Wrong) }, "Review_Mismatch")]
+}))
+
+Report := Suite.Run_Suite()
+Must Report.All_Passed Else Stall(Reason = "Contract_Test_Failed",
+    Detail = Report.Results.Filter(Run => Run.Status != "Passed").Map(Run => Run.Case_ID + " " + Run.Error_Detail).Join(", "))
+Report
