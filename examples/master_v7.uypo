@@ -1,0 +1,17 @@
+// @uypo-kind: module
+// A v6 evaluator reports Missing_Field for both Tank.Pressure and
+// Tank.Can_Water(6, 3). The syntax tells us which question was asked.
+Import Master_Dictionary@"7.0.0" as M
+
+Legacy := M.Diagnose("6.0", "Open", "Call", "Instance", "Absent", "Missing_Field")
+Reading := M.Diagnose("7.0", "Open", "Member", "Instance", "Absent", "Missing_Field")
+Guided := M.Diagnose("7.0", "Guided", "Call", "Instance", "Absent", "Missing_Field")
+Open_Call := M.Diagnose("7.0", "Open", "Call", "Instance", "Absent", "Missing_Field")
+Failed := M.Diagnose("7.0", "Open", "Call", "Instance", "Callable", "Insufficient_Water")
+
+Must Legacy.Original_Reason == "Missing_Field" Else "Lost_Diagnostic"
+Must Reading.Action == "Request_Clarification" Else "Invented_Reading"
+Must Guided.Action == "Suggest_Existing_Composition" Else "Unexpected_Draft"
+Must Failed.Action == "Propagate_Stall" Else "Ignored_Precondition"
+(Version = M.Specification().Target, Legacy = Legacy.Action, Field = Reading.Action,
+    Guided = Guided.Action, Open = Open_Call.Action, Known_Failure = Failed.Original_Reason)

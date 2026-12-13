@@ -283,6 +283,7 @@ class SketchLit(ASTNode):
 @dataclass(frozen=True)
 class RefExpr(ASTNode):
     target_path: tuple[str, ...]
+    call_args: tuple[CallArg, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -471,6 +472,13 @@ class UypoPostLex(PostLex):
         while i < n:
             tok = tokens[i]
             if tok.type != "NEWLINE":
+                # The v6 grammar permits these soft keywords as member names.
+                if last_emitted is not None and last_emitted.value == "." and tok.type in {
+                    "_KW_TRY", "_KW_MUST", "_KW_RETURN", "_KW_WHEN", "_KW_WHILE",
+                    "_KW_TRANSACTION", "_KW_BOUNDARY", "_KW_IMPORT", "_KW_DICTIONARY",
+                    "_KW_STRUCTURE", "_KW_RELATION", "_KW_FUNCTION", "SKETCH_KW",
+                }:
+                    tok = Token.new_borrow_pos("IDENT", tok.value, tok)
                 val = tok.value
                 if val in ("(", "[", "{"):
                     delim_stack.append(val)
@@ -816,11 +824,18 @@ class UypoTransformer(Transformer):
 
     # --- Structures, Relations, Functions, Sketches ---
 
+    def boundary_name(self, items: list[Any]) -> str:
+        return "Boundary"
+
     @v_args(meta=True)
     def field_decl(self, meta: Any, items: list[Any]) -> FieldDecl:
         name = str(items[0])
-        type_expr = items[1]
-        default = items[2] if len(items) > 2 else None
+        if len(items) > 1 and isinstance(items[1], TypeExpr):
+            type_expr = items[1]
+            default = items[2] if len(items) > 2 else None
+        else:
+            type_expr = TypeExpr(options=(TypeAtom(name="Any"),))
+            default = items[1] if len(items) > 1 else None
         return FieldDecl(name=name, type_expr=type_expr, default=default, span=_meta_span(meta))
 
     @v_args(meta=True)
@@ -1153,6 +1168,11 @@ class UypoTransformer(Transformer):
     def ref_expr(self, meta: Any, items: list[tuple[str, ...]]) -> RefExpr:
         return RefExpr(target_path=items[0], span=_meta_span(meta))
 
+    @v_args(meta=True)
+    def ref_call(self, meta: Any, items: list[Any]) -> RefExpr:
+        args = tuple(items[1]) if len(items) > 1 else ()
+        return RefExpr(target_path=items[0], call_args=args, span=_meta_span(meta))
+
     # --- Postfix & Calls ---
 
     @v_args(meta=True)
@@ -1329,6 +1349,25 @@ def try_compile_cnl(text: str) -> str | None:
         return None
     body = s[:-1].strip() if s.endswith((".", "?")) else s
 
+    # Legacy controlled English. Each result is parsed again in strict mode.
+    if re.fullmatch(r"(?:Inspect|Show)\s+Workspace\s+Stalls", body, re.IGNORECASE):
+        return "Workspace.Stalls()"
+    m = re.fullmatch(rf"Set\s+({_IDENT})\s+of\s+({_PATH})\s+to\s+(.+)", body, re.IGNORECASE)
+    if m:
+        return f"{m[2]}.{m[1]} = {m[3]}"
+    m = re.fullmatch(rf"Set\s+({_PATH})'s\s+({_IDENT})\s+to\s+(.+)", body, re.IGNORECASE)
+    if m:
+        return f"{m[1]}.{m[2]} = {m[3]}"
+    m = re.fullmatch(r"Require\s+that\s+(.+?)(?:,?\s+otherwise\s+(.+))?", body, re.IGNORECASE)
+    if m:
+        return f"Must {m[1]}" + (f" Else {m[2]}" if m[2] else "")
+    m = re.fullmatch(rf"(?:Save\s+)?Snapshot\s+(?:of\s+)?({_PATH})(?:\s+as\s+({_IDENT}))?", body, re.IGNORECASE)
+    if m:
+        return (f"{m[2]} := " if m[2] else "") + f"{m[1]}.Snapshot()"
+    m = re.fullmatch(rf"(Don|Doff|Accept|Reject)\s+({_PATH})", body, re.IGNORECASE)
+    if m:
+        return f"{m[2]}.{m[1].capitalize()}()"
+
     # --- Core & CLI Shortcuts ---
     m = re.match(rf"^(?:Save|Bind)\s+({_IDENT})\s*=\s*(.+)$", body, re.IGNORECASE)
     if m:
@@ -1350,7 +1389,7 @@ def try_compile_cnl(text: str) -> str | None:
     if m:
         return f"{m.group(1)} = {m.group(1)} - {m.group(2).strip()}"
 
-    m = re.match(rf"^Inspect\s+({_PATH})$", body, re.IGNORECASE)
+    m = re.match(rf"^(?:Inspect|Show)\s+({_PATH})$", body, re.IGNORECASE)
     if m:
         return f"{m.group(1)}.Inspect()"
 

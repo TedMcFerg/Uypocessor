@@ -359,7 +359,10 @@ def format_node(node: ASTNode, level: int = 0) -> str:
         return "\n".join(lines)
 
     if isinstance(node, RefExpr):
-        return "->" + ".".join(node.target_path)
+        target = "->" + ".".join(node.target_path)
+        if node.call_args is not None:
+            target += "(" + ", ".join(_format_call_arg(a, level) for a in node.call_args) + ")"
+        return target
 
     if isinstance(node, AttrAccess):
         return f"{format_node(node.target, level)}.{node.attr}"

@@ -4,6 +4,7 @@ Use `python -m uypocessor --list-dicts --json` at the repository root for the fu
 
 | Dictionary | Version | What it computes or represents |
 | --- | --- | --- |
+| [Master_Dictionary](core/master_dictionary_v7.uypo) | 7.0.0 | [Language rules, v6 compatibility, missing calls and relation review](../docs/master_dictionary_v7.md) |
 | [Computer_Basics](core/computer_basics.uypo) | 1.0.0 | Queues, stacks, sets, bounded sequences and reproducible draws |
 | [Test_Harness](core/test_harness.uypo) | 1.0.0 | Fixtures, expected stalls, assertions and per-case results |
 | [Processor_Kernel](core/processor_kernel.uypo) | 0.1.0 | FIFO scheduling, attention budgets and advisory confidence decisions |

@@ -48,7 +48,9 @@ boundary_attr: IDENT "=" _nl? expr
 structure_decl: _KW_STRUCTURE IDENT (_KW_EXTENDS dotted_name)? modifier_clause? "{" _sep? struct_body? "}"
 struct_body: struct_member (_sep struct_body?)?
 ?struct_member: STRING                                              -> docstring
-              | IDENT ":" type_expr ("=" _nl? expr)?                -> field_decl
+              | field_name (":" type_expr)? ("=" _nl? expr)?       -> field_decl
+// v6.0 permits implicit Any fields and a field named Boundary.
+?field_name: IDENT | _KW_BOUNDARY -> boundary_name
 
 // --- Relation & Function Declarations ---
 relation_decl: _KW_RELATION dotted_name "(" _nl? param_list? ")" return_type? modifier_clause? block
@@ -77,7 +79,7 @@ sketch_field_entry: IDENT "=" _nl? expr                             -> sketch_kv
 // --- Type Expressions ---
 type_expr: type_atom ("|" _nl? type_atom)*
 type_atom: type_name (LT _nl? type_args GT)? QMARK?
-type_name: dotted_name | SKETCH_KW
+type_name: dotted_name | SKETCH_KW | NULL
 type_args: type_expr _nl? ("," _nl? type_args?)?
 
 // --- Control & Assignment Statements ---
@@ -157,8 +159,13 @@ tx_expr: _KW_TRANSACTION block
 
 ?unary_expr: MINUS unary_expr                                       -> neg_op
            | "~" unary_expr                                         -> approx_op
-           | _THIN_ARROW dotted_name                                -> ref_expr
+           | reference
            | postfix
+
+// In a v6 proposal, -> Object.Method(args) quotes the call, including
+// the arguments. It must not invoke Object.Method during evaluation.
+reference: _THIN_ARROW dotted_name                                    -> ref_expr
+         | _THIN_ARROW dotted_name "(" _nl? arg_list? ")"              -> ref_call
 
 ?postfix: atom
         | postfix "." IDENT                                         -> attr_access
@@ -207,7 +214,7 @@ tx_expr: _KW_TRANSACTION block
 
 ?c_unary_expr: MINUS c_unary_expr                                   -> neg_op
              | "~" c_unary_expr                                     -> approx_op
-             | _THIN_ARROW dotted_name                              -> ref_expr
+             | reference
              | c_postfix
 
 ?c_postfix: c_atom
@@ -242,7 +249,7 @@ record_fields: record_field _nl? ("," _nl? record_fields?)?
 record_field: IDENT "=" _nl? expr
 
 arg_list: call_arg _nl? ("," _nl? arg_list?)?
-call_arg: IDENT "=" _nl? expr                                       -> named_arg
+call_arg: field_name "=" _nl? expr                                       -> named_arg
         | IDENT _FAT_ARROW _nl? expr                                -> lambda_arg
         | expr                                                      -> pos_arg
 

@@ -131,6 +131,14 @@ def _extract_module_metadata(
                 elif isinstance(item, StringLit):
                     exports.append(item.value)
 
+    # The v6.0 draft convention allows omitted Exports or Exports = All.
+    # Never re-export imports, reveal a private 6.1 symbol or widen an explicit [].
+    export_expr = dict(dict_decl.attrs).get("Exports")
+    export_all = export_expr is None or (isinstance(export_expr, VarRef) and export_expr.name == "All")
+    if language == "6.0" and export_all:
+        exports = [node.name for node in (*dict_decl.items, *program.statements)
+                   if isinstance(node, (StructureDecl, FunctionDecl))]
+
     for item in dict_decl.items:
         if isinstance(item, ImportStmt):
             imports.append(
@@ -404,6 +412,8 @@ class UypoLoader:
 
             mod_obj = self.workspace.modules.get(desc.name)
             if mod_obj:
+                if desc.language == "6.0":
+                    mod_obj.exports = desc.exports
                 missing = set(mod_obj.exports).difference(mod_obj.env.bindings)
                 if missing:
                     return LoadReceipt(ok=False, stall=UypoStall(

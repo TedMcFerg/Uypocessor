@@ -9,6 +9,7 @@ from uypocessor.uypo_writer import format_program
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = {
+    "Master_Dictionary": "7.0.0",
     "Dependency_Planning": "1.0.0",
     "Character_Suit": "1.0.0",
     "Memory_Store": "1.0.0",

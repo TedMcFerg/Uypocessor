@@ -1,6 +1,6 @@
 """Deterministic Uypocode v6.1 AST evaluator for Uypocessor.
 
-Supports full v6.0 semantics (Dictionaries, Structures, Relations, Functions,
+Supports v6.0 constructs (Dictionaries, Structures, Relations, Functions,
 strict lexical scoping, Snapshots/Diff/Restore, Transaction rollback, effect
 checking, Stall vs. Productive_Stall immunity) plus v6.1 imprecision primitives
 (Approx, Range, Spread, Band, and deferred Sketch with .Crystallize()).
@@ -164,13 +164,15 @@ class UypoProductiveStall:
 @dataclass
 class UypoSemanticProposal:
     content: Any
-    confidence: float = 0.0
+    confidence: float | str = 0.0
     rationale: str = ""
     record_id: str = field(default_factory=lambda: f"prop-{_new_id()}")
+    source_text: str = ""
 
     def to_plain(self) -> dict[str, Any]:
         return {
             "__uypo__": "Semantic_Proposal",
+            **({"source_text": self.source_text} if self.source_text else {}),
             "record_id": self.record_id,
             "content": to_plain_data(self.content),
             "confidence": self.confidence,
@@ -801,10 +803,15 @@ class UypoEvaluator:
         return ps
 
     def _builtin_semantic_proposal(self, pos: list[Any], named: dict[str, Any]) -> UypoSemanticProposal:
-        content = named.get("Content", pos[0] if len(pos) > 0 else None)
-        conf = float(named.get("Confidence", pos[1] if len(pos) > 1 else 0.0))
+        # Older proposal records carry a quoted Candidate and a confidence
+        # label. Preserve the label without treating it as an approval score.
+        content = named.get("Content", named.get("Candidate", pos[0] if pos else None))
+        conf = named.get("Confidence", pos[1] if len(pos) > 1 else 0.0)
+        if not (isinstance(conf, str) and conf.lower() in ("low", "medium", "high")):
+            conf = float(conf)
         rationale = str(named.get("Rationale", pos[2] if len(pos) > 2 else ""))
-        prop = UypoSemanticProposal(content=content, confidence=conf, rationale=rationale)
+        prop = UypoSemanticProposal(content=content, confidence=conf, rationale=rationale,
+                                    source_text=str(named.get("Source_Text", "")))
         self.workspace.proposals.append(prop)
         return prop
 
@@ -907,7 +914,12 @@ class UypoEvaluator:
                 )
             )
 
+    def _require_live(self, inst: UypoInstance) -> None:
+        if inst.instance_id not in self.workspace.instances:
+            raise _StallSignal(UypoStall("Deleted_Instance", inst.struct_def.qualified_name, inst.instance_id))
+
     def _check_instance_writable(self, inst: UypoInstance, attr: str) -> None:
+        self._require_live(inst)
         if inst.struct_def.read_only:
             raise _StallSignal(
                 UypoStall(
@@ -1338,6 +1350,10 @@ class UypoEvaluator:
         if isinstance(node, Block):
             return UypoLogic(block=node, env=env)
         if isinstance(node, RefExpr):
+            if node.call_args is not None:
+                # A quoted v6 call is data. Never evaluate the receiver or arguments.
+                from uypocessor.uypo_writer import format_node
+                return UypoReference(target_path=(format_node(node)[2:],))
             return UypoReference(target_path=node.target_path)
 
         # --- v6.1 Imprecision Expressions ---
@@ -1482,7 +1498,7 @@ class UypoEvaluator:
             inst_id: {k: _snapshot_encode(v, env_snapshot) for k, v in inst.fields.items()}
             for inst_id, inst in self.workspace.instances.items()
         }
-        existing_ids = set(self.workspace.instances)
+        existing_instances = self.workspace.instances.copy()
         snapshots = self.workspace.snapshots.copy()
         proposal_count = len(self.workspace.proposals)
         open_count = len(self.workspace.productive_stalls)
@@ -1494,12 +1510,10 @@ class UypoEvaluator:
             self.workspace.snapshots = snapshots
             del self.workspace.proposals[proposal_count:]
             del self.workspace.productive_stalls[open_count:]
-            for inst_id in list(self.workspace.instances.keys()):
-                if inst_id not in existing_ids:
-                    del self.workspace.instances[inst_id]
+            self.workspace.instances.clear()
+            self.workspace.instances.update(existing_instances)
             for inst_id, fields in inst_snapshot.items():
-                if inst_id in self.workspace.instances:
-                    self.workspace.instances[inst_id].fields = fields
+                self.workspace.instances[inst_id].fields = fields
             for scope, saved_bindings in env_snapshot.items():
                 scope.bindings = saved_bindings
 
@@ -1691,13 +1705,14 @@ class UypoEvaluator:
             )
 
         if isinstance(target, UypoInstance):
+            self._require_live(target)
             if attr in target.fields:
                 return target.fields[attr]
             if attr == "Instance_ID":
                 return target.instance_id
             if self.workspace.resolve_relation(target.struct_def, attr) is not None:
                 return BoundMethod(target, attr)
-            if attr in ("Snapshot", "Diff", "Restore", "Inspect", "To_Record", "With"):
+            if attr in ("Snapshot", "Diff", "Restore", "Inspect", "To_Record", "With", "Copy", "Delete"):
                 return BoundMethod(target, attr)
             raise _StallSignal(
                 UypoStall(
@@ -1753,6 +1768,12 @@ class UypoEvaluator:
                 return target.record_id
             if attr == "Inspect":
                 return BoundMethod(target, "Inspect")
+
+        if isinstance(target, UypoSemanticProposal):
+            fields = {"Content": target.content, "Candidate": target.content, "Source_Text": target.source_text,
+                      "Confidence": target.confidence, "Rationale": target.rationale, "Record_ID": target.record_id}
+            if attr in fields:
+                return fields[attr]
 
         if isinstance(target, UypoSnapshot):
             mapping = {
@@ -1935,6 +1956,23 @@ class UypoEvaluator:
     # ------------------------------------------------------------------
 
     def _eval_call(self, node: CallExpr, env: Env) -> Any:
+        # v6 recovery suffixes must intercept the target stall before normal
+        # member lookup. A successful call must not evaluate the fallback.
+        if isinstance(node.callee, AttrAccess) and node.callee.attr in ("Try", "Must"):
+            method = node.callee.attr
+            if len(node.args) > 1:
+                raise _StallSignal(UypoStall("Invalid_Arguments", method, "Expected zero or one argument."))
+            try:
+                target = self._eval_expr(node.callee.target, env)
+            except _StallSignal as sig:
+                target = sig.stall
+            if not isinstance(target, UypoStall) and (method == "Try" or target is not None):
+                return target
+            if method == "Try":
+                return self._eval_expr(node.args[0].value, env) if node.args else None
+            detail = self._eval_expr(node.args[0].value, env) if node.args else "Requirement unmet."
+            raise _StallSignal(UypoStall("Requirement_Unmet", "Must", str(detail)))
+
         callee = self._eval_expr(node.callee, env)
         pos: list[Any] = []
         named: dict[str, Any] = {}
@@ -2163,6 +2201,7 @@ class UypoEvaluator:
             return self.instantiate(recv, pos, named)
 
         if isinstance(recv, UypoInstance):
+            self._require_live(recv)
             rdef = self.workspace.resolve_relation(recv.struct_def, name)
             if rdef is not None:
                 return self._call_relation_def(rdef, recv, pos, named)
@@ -2198,13 +2237,17 @@ class UypoEvaluator:
         if _is_number(recv):
             if name == "Abs":
                 return abs(recv)
+            if name == "To_Text":
+                return str(recv)
+            if name in ("Min", "Max") and len(pos) == 1 and _is_number(pos[0]):
+                return min(recv, pos[0]) if name == "Min" else max(recv, pos[0])
             if name == "Floor":
                 return math.floor(recv)
             if name == "Ceil":
                 return math.ceil(recv)
             if name == "Round":
                 digits = int(pos[0]) if pos else 0
-                return round(recv, digits) if digits > 0 else round(recv)
+                return round(recv, digits) if digits else round(recv)
 
         raise _StallSignal(
             UypoStall("Unknown_Method", "Evaluator", f"No method '{name}' on {self._value_type_name(recv)}.")
@@ -2217,6 +2260,13 @@ class UypoEvaluator:
         pos: list[Any],
         named: dict[str, Any],
     ) -> Any:
+        if name == "Copy":
+            fields = {key: _snapshot_encode(value) for key, value in inst.fields.items()}
+            return self.instantiate(inst.struct_def, named=fields)
+        if name == "Delete":
+            self._check_instance_writable(inst, "Delete")
+            del self.workspace.instances[inst.instance_id]
+            return None
         if name == "Snapshot":
             label = str(named.get("Label", pos[0] if pos else ""))
             copied = {k: _snapshot_encode(v) for k, v in inst.fields.items()}
@@ -2279,6 +2329,11 @@ class UypoEvaluator:
         raise _StallSignal(UypoStall("Unknown_Method", inst.struct_def.qualified_name, f"Unknown method '{name}'."))
 
     def _call_text_method(self, s: str, name: str, pos: list[Any]) -> Any:
+        if name == "To_Number":
+            try:
+                return float(s) if "." in s else int(s)
+            except ValueError as exc:
+                raise _StallSignal(UypoStall("Invalid_Number", "Text.To_Number", s)) from exc
         if name == "Trim":
             return s.strip()
         if name == "Lower":
@@ -2334,6 +2389,13 @@ class UypoEvaluator:
             return lst[0] if lst else None
         if name == "Last":
             return lst[-1] if lst else None
+        if name == "At":
+            # Unlike Get(index, default), At preserves the v6 bounds stall.
+            if len(pos) != 1 or type(pos[0]) is not int:
+                raise _StallSignal(UypoStall("Type_Mismatch", "List.At", "Expected one integer index."))
+            if not 0 <= pos[0] < len(lst):
+                raise _StallSignal(UypoStall("Index_Out_Of_Bounds", "List.At", str(pos[0])))
+            return lst[pos[0]]
         if name == "Get":
             i = int(pos[0])
             return lst[i] if 0 <= i < len(lst) else (pos[1] if len(pos) > 1 else None)
@@ -2396,7 +2458,16 @@ class UypoEvaluator:
             if not pos:
                 return None
             key = str(pos[0])
-            return rec.fields[key] if key in rec.fields else (pos[1] if len(pos) > 1 else None)
+            if key in rec.fields:
+                return rec.fields[key]
+            if len(pos) > 1:
+                return pos[1]
+            # Use the defining module, even when called from a newer project.
+            # A v6.0 missing key triggers .Try(...), an explicit Null does not.
+            owner = self.workspace.modules.get(self._current_module_name)
+            if owner is not None and owner.language == "6.0":
+                raise _StallSignal(UypoStall("Unknown_Key", "Record.Get", key))
+            return None
         if name == "Keys":
             return list(rec.fields.keys())
         if name == "Values":

@@ -53,8 +53,8 @@ class Processor:
         if self.loader.parse_errors:
             raise ProjectError("\n".join(f"{p}: {s.reason} {s.detail}" for p, s in self.loader.parse_errors.items()))
         for d in self.loader.index.values():
-            if d.language != "6.1":
-                raise ProjectError(f"Expected Language 6.1 in {d.path}")
+            if d.language not in ("6.0", "6.1", "7.0"):
+                raise ProjectError(f"Unsupported Language {d.language!r} in {d.path}")
         if db is None and project is not None:
             state = self.project / ".uypocessor"
             state.mkdir(exist_ok=True)

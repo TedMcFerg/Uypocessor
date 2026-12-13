@@ -2,6 +2,8 @@
 
 Uypocessor runs Uypocode 6.1 from the command line or Python. A project defines its vocabulary, rules and starting state in `.uypo` files. The same processor can allocate farm supplies, model a greenhouse or order tasks by prerequisite.
 
+[Master Dictionary v7](docs/master_dictionary_v7.md) runs on both v6 consoles. Import it with `Import Master_Dictionary@"7.0.0" as M` in the standalone runner. The [example](examples/master_v7.uypo) compares how v6 and v7 handle a missing relation.
+
 ## Quick start
 
 Use Python 3.11 or newer from the repository root. The examples run locally without a model.
