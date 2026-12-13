@@ -63,11 +63,13 @@ The [resolver](uypocessor/relation_resolver.py) preserves the original stall. Th
 
 [Relation discovery](docs/relation_discovery.md) first looks for existing expressions. Here it suggests `Tank.Liters >= Garden.Required(6, 3)` from the first check in `Water`. Suggestions are advisory. No model runs, no water is consumed and the call stays unresolved.
 
+If you want a reusable definition after reviewing those suggestions, [draft a relation](docs/relation_generator.md) with `:relation` in a v7 Open console or `Processor.generate_relation` in Python. Supply a declaration yourself or request one from local Ollama. The generator returns a candidate and its required checks. It never runs or installs the declaration.
+
 ## Input and review
 
 - Files and batch expressions use strict Uypocode by default. The console and `--guided --eval` also accept precise English such as `What is Tank.Liters?`. Loose shorthand such as `Structure Table : legs=4, top=flat` produces a deferred sketch.
 - `:preview Tank.Water(2, 3)` evaluates against current state and discards the changes. A failed file also discards its bindings, mutations, imports and buffered output.
-- To experiment with language input, run `python -m uypocessor --project examples/greenhouse --ollama-model ornith-1.5:9b` with an installed local model. Only `:ask` sends your request, visible names, types and public dictionary signatures to the local Ollama endpoint on port 11434. It displays the proposed Uypocode and previews it. Use `:accept` or `:reject`. A changed workspace invalidates the proposal.
+- To experiment with language input, run `python -m uypocessor --project examples/greenhouse --ollama-model ornith-1.5:9b` with an installed local model. The `:ask` command sends your request, visible names, types and public dictionary signatures to the local Ollama endpoint on port 11434. It displays the proposed Uypocode and previews it. Use `:accept` or `:reject`. A changed workspace invalidates the proposal.
 - The standard host grants buffered `Emit` only. A dictionary's `Requires` metadata does not grant capabilities. Operations requiring external tools or a semantic provider remain unavailable to deterministic code. Use trusted projects and databases. This interpreter is not a security sandbox.
 
 ## Python interface
@@ -104,4 +106,4 @@ python -m uypocessor.uypo_writer --selftest
 python Uypo-cessor/uypo_parser.py --selftest
 ```
 
-The console approval test supplies a simulated Ollama response. The test suite runs offline.
+The console and relation generation tests simulate Ollama responses. The test suite runs offline.

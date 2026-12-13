@@ -72,7 +72,8 @@ HELP = """Enter Uypocode, precise English or a loose sketch. Use :run for a mult
 :run <path>            Run a project file atomically
 :preview <source>      Try a command without committing it
 :ask <request>         Request a draft from local Ollama when configured
-:accept / :reject      Apply or discard the current draft
+:relation <json>       Draft one relation from the last v7 Open miss. Never executes it.
+:accept / :reject      Apply or discard the current :ask draft
 :quit                  Close this workspace"""
 
 
@@ -107,6 +108,22 @@ def console(proc, model=None):
                 source, revision = pending
                 pending = None
                 display(proc.execute(source, expected_revision=revision))
+            elif command == ":relation":
+                pending = None  # A relation candidate never enters the legacy :accept path.
+                if proc.last_relation_miss is None:
+                    raise ValueError("First submit a missing instance call in v7 Open mode.")
+                contract = json.loads(arg)
+                required = {"intent", "example", "counterexample"}
+                if (not isinstance(contract, dict) or not required <= contract.keys()
+                        or contract.keys() - required - {"source", "max_effect"}):
+                    raise ValueError("Expected intent, example, counterexample and optional max_effect or source.")
+                if "source" not in contract:
+                    if not model:
+                        raise ValueError("Provide source or start with --ollama-model NAME.")
+                    contract["model"] = model
+                candidate = proc.generate_relation(proc.last_relation_miss, **contract)
+                print(json.dumps({"candidate": candidate.to_dict(), "required_checks": candidate.required_checks,
+                                  "next_step": "Run_Checks"}, ensure_ascii=False, indent=2))
             elif command == ":ask":
                 pending = None
                 if not model:
@@ -149,7 +166,7 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true", help="Return one JSON object")
     parser.add_argument("--guided", action="store_true", help="Enable precise English and sketches for --eval")
     parser.add_argument("--preview", action="store_true", help="Discard changes from the submitted program")
-    parser.add_argument("--ollama-model", help="Enable :ask against local Ollama in the console")
+    parser.add_argument("--ollama-model", help="Enable :ask and :relation against local Ollama in the console")
     args = parser.parse_args(argv)
     batch = args.eval is not None or args.run is not None
     if args.preview and not batch:

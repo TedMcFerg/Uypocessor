@@ -33,7 +33,7 @@ class Discovery:
     suggestions: tuple[Suggestion, ...] = ()
 
 
-def _visible_functions(env):
+def visible_functions(env):
     """Use only directly visible names, respecting shadowing and selective imports."""
     hidden = set()
     while env is not None:
@@ -68,7 +68,7 @@ def _name_rank(wanted: str, available: str) -> int | None:
     return None
 
 
-def _bind(params, args):
+def bind_arguments(params, args):
     """Match the interpreter's positional-then-named binding without running defaults."""
     pos = [a for a in args if a.kind == "pos"]
     if len(pos) > len(params):
@@ -89,7 +89,9 @@ def _bind(params, args):
     return bound
 
 
-class _Search:
+class RelationScope:
+    """Static lookup rules shared by discovery and candidate preparation."""
+
     def __init__(self, evaluator: UypoEvaluator, env: Env, receiver: UypoInstance,
                  call: CallExpr, miss: Resolution):
         self.ev = evaluator
@@ -106,7 +108,7 @@ class _Search:
         owner = self.ws.modules.get(operation.module_name)
         return owner is None or set(owner.requires) <= self.ws.host.granted_capabilities
 
-    def _allowed(self, operation):
+    def allowed(self, operation):
         effects = set(operation.effects)
         if not effects <= {"Pure", "Read"} or operation.external_caps:
             return False
@@ -119,7 +121,7 @@ class _Search:
             return False
         return True
 
-    def _types(self, arg: ASTNode) -> set[str]:
+    def argument_types(self, arg: ASTNode) -> set[str]:
         """Known types of inert arguments. Never inspect by evaluating an expression."""
         literal = {NumberLit: "Number", BoolLit: "Boolean", NullLit: "Null", StringLit: "Text"}
         if type(arg) in literal:
@@ -138,16 +140,16 @@ class _Search:
                     cur = self.ws.resolve_structure(cur.parent_name, cur.module_name) if cur.parent_name else None
                 return names
             return {self.ev._value_type_name(value)}
-        if isinstance(arg, ApproxExpr) and self._types(arg.value) == {"Number"}:
+        if isinstance(arg, ApproxExpr) and self.argument_types(arg.value) == {"Number"}:
             return {"Approx"}
-        if isinstance(arg, RangeExpr) and self._types(arg.low) == self._types(arg.high) == {"Number"}:
+        if isinstance(arg, RangeExpr) and self.argument_types(arg.low) == self.argument_types(arg.high) == {"Number"}:
             return {"Approx"}
-        if isinstance(arg, SpreadExpr) and self._types(arg.center) == self._types(arg.spread) == {"Number"}:
+        if isinstance(arg, SpreadExpr) and self.argument_types(arg.center) == self.argument_types(arg.spread) == {"Number"}:
             return {"Approx"}
-        if isinstance(arg, UnaryOp) and arg.op == "-" and self._types(arg.operand) == {"Number"}:
+        if isinstance(arg, UnaryOp) and arg.op == "-" and self.argument_types(arg.operand) == {"Number"}:
             return {"Number"}
         if isinstance(arg, BinaryOp) and arg.op in ("+", "-", "*", "/", "%"):
-            if self._types(arg.left) == self._types(arg.right) == {"Number"}:
+            if self.argument_types(arg.left) == self.argument_types(arg.right) == {"Number"}:
                 return {"Number"}
         return set()
 
@@ -162,15 +164,15 @@ class _Search:
             return binding.structures.get(symbol) if symbol in binding.exports else None
         return self.ws.resolve_structure(name, op.module_name)
 
-    def _fits(self, op, args, *, receiver_first=False):
+    def match_arguments(self, op, args, *, receiver_first=False):
         params = op.decl.params
-        bound = _bind(params, args)
+        bound = bind_arguments(params, args)
         if bound is None or (receiver_first and (not params or not params[0].type_expr)):
             return None
         for i, param in enumerate(params):
             if param.name not in bound or not param.type_expr:
                 continue
-            actual = self._types(bound[param.name])
+            actual = self.argument_types(bound[param.name])
             for option in param.type_expr.options:
                 declared = self._structure(op, option.name)
                 if declared and declared.qualified_name in actual:
@@ -217,7 +219,7 @@ class _Search:
             if any(not isinstance(a.value, VarRef) or a.value.name not in bound for a in call.args):
                 return
             args = tuple(replace(a, value=bound[a.value.name]) for a in call.args)
-            if self._fits(helper, args) is None:
+            if self.match_arguments(helper, args) is None:
                 return
             bound = {**bound, local.name: CallExpr(visible, args)}
         if not statements or not isinstance(statements[0], MustStmt):
@@ -241,7 +243,7 @@ class _Search:
         if (not isinstance(self.target, VarRef) or self.target.version is not None
                 or self.env.lookup(self.target.name)[1] is not self.receiver):
             return Discovery("Needs_Context")
-        if any(a.kind not in ("pos", "named") or not self._types(a.value) for a in self.call.args):
+        if any(a.kind not in ("pos", "named") or not self.argument_types(a.value) for a in self.call.args):
             return Discovery("Needs_Context")
 
         self._find_functions(self.miss.member)
@@ -250,8 +252,8 @@ class _Search:
         return Discovery("Review_Suggestions" if hits else "No_Match", hits)
 
     def _find_functions(self, wanted):
-        for visible, fn in _visible_functions(self.env):
-            if not self._allowed(fn):
+        for visible, fn in visible_functions(self.env):
+            if not self.allowed(fn):
                 continue
             old = self.functions.get(id(fn))
             if old is None or _alias_order(visible) < _alias_order(old[0]):
@@ -259,7 +261,7 @@ class _Search:
 
         args = (CallArg("pos", self.target), *self.call.args)
         for visible, fn in self.functions.values():
-            if self._fits(fn, args, receiver_first=True) is None:
+            if self.match_arguments(fn, args, receiver_first=True) is None:
                 continue
             rank = _name_rank(wanted, fn.name)
             kind = "Function"
@@ -292,12 +294,12 @@ class _Search:
             guard = wanted == "Can_" + name
             if rank is None and not guard:
                 continue
-            bound = self._fits(op, self.call.args)
+            bound = self.match_arguments(op, self.call.args)
             if bound is None:
                 continue
             if guard and set(op.effects) == {"Write"} and not op.external_caps:
                 self._guard(op, bound)
-            if rank is not None and self._allowed(op):
+            if rank is not None and self.allowed(op):
                 self._add(rank, "Relation", replace(self.call, callee=AttrAccess(self.target, name)),
                           f"{op.target_type}.{name}", op.module_name, "Read" if "Read" in op.effects else "Pure",
                           "Similar name and compatible parameters on this receiver.")
@@ -313,4 +315,4 @@ def discover_relations(evaluator: UypoEvaluator, env: Env, receiver: UypoInstanc
             or site.callee.attr != miss.member or receiver.instance_id != miss.receiver_id
             or evaluator.workspace.instances.get(miss.receiver_id) is not receiver):
         return Discovery("Needs_Context")
-    return _Search(evaluator, env, receiver, site, miss).run()
+    return RelationScope(evaluator, env, receiver, site, miss).run()

@@ -11,6 +11,7 @@ from .evaluator import (
     FunctionDef, StructureDef, UypoEvaluator, UypoModule, UypoStall, stable_ids, to_plain_data,
 )
 from .relation_discovery import Discovery
+from . import relation_generator
 from .relation_resolver import RelationResolver, Resolution
 from .uypo_loader import UypoLoader
 from .uypo_parser import DictionaryDecl, FunctionDecl, RelationDecl, StructureDecl, UypoParser
@@ -39,6 +40,7 @@ class Processor:
     def __init__(self, project=None, *, db=None, dictionary_paths=(), max_steps=50_000,
                  language="6.1", mode="Strict"):
         self.resolver = RelationResolver(language, mode)
+        self._last_relation_miss: Result | None = None
         self.project = Path(project or ".").resolve()
         if not self.project.is_dir():
             raise ProjectError(f"Missing project directory {self.project}")
@@ -101,6 +103,14 @@ class Processor:
     @property
     def workspace(self):
         return self.loader.workspace
+
+    @property
+    def last_relation_miss(self):
+        return self._last_relation_miss
+
+    def generate_relation(self, failure: Result, **contract) -> relation_generator.Candidate:
+        """Produce an inert human or Ollama candidate for this processor's last missing call."""
+        return relation_generator.generate_relation(self, failure, **contract)
 
     def _reset(self):
         # Share only frozen ASTs. Replaying with fresh environments also restores
@@ -181,6 +191,7 @@ class Processor:
 
     def execute(self, source, *, guided=False, preview=False, boot=False, expected_revision=None):
         """Run one atomic submission. A preview never commits or publishes output."""
+        self._last_relation_miss = None
         parsed = self.parser.parse(source, mode="Guided" if guided else "Strict")
         if not parsed.ok:
             return Result(False, stall=parsed.stall.to_uypo_dict(), revision=self.revision)
@@ -219,8 +230,11 @@ class Processor:
                 if boot:
                     self.startup = parsed.compiled_source
                 dirty = False
-            return replace(result, surface=parsed.surface, revision=self.revision,
-                           emitted=() if preview else result.emitted)
+            result = replace(result, surface=parsed.surface, revision=self.revision,
+                             emitted=() if preview else result.emitted)
+            if result.resolution and result.resolution.action == "Request_Relation_Draft":
+                self._last_relation_miss = result
+            return result
         finally:
             if dirty:
                 self._reset()
