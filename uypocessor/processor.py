@@ -1,0 +1,232 @@
+"""Project API with a deterministic, append-only SQLite program journal."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from .evaluator import (
+    FunctionDef, StructureDef, UypoEvaluator, UypoModule, UypoStall, stable_ids, to_plain_data,
+)
+from .uypo_loader import UypoLoader
+from .uypo_parser import DictionaryDecl, FunctionDecl, RelationDecl, StructureDecl, UypoParser
+from .uypo_writer import project_module_schemas
+
+
+class ProjectError(ValueError):
+    """A workspace cannot be resumed without changing its meaning."""
+
+
+@dataclass(frozen=True)
+class Result:
+    ok: bool
+    value: object = None
+    stall: dict | None = None
+    emitted: tuple = ()
+    surface: str = "Canonical"
+    revision: int = 0
+
+
+class Processor:
+    """One local project per database. Discard a failed evaluation before the next turn."""
+
+    def __init__(self, project=None, *, db=None, dictionary_paths=(), max_steps=50_000):
+        self.project = Path(project or ".").resolve()
+        if not self.project.is_dir():
+            raise ProjectError(f"Missing project directory {self.project}")
+        roots = [Path(__file__).resolve().parents[1] / "dictionaries"]
+        for path in dictionary_paths:
+            if not Path(path).is_dir():
+                raise ProjectError(f"Missing dictionary directory {path}")
+            roots.append(Path(path))
+        if project is not None:
+            roots.append(self.project / "dictionaries")
+        if max_steps < 1:
+            raise ProjectError("max_steps must be positive")
+        self.max_steps = max_steps
+        self._session = uuid.uuid4()
+        self.parser = UypoParser()
+        self.loader = UypoLoader(search_paths=roots, parser=self.parser)
+        self.loader.scan()
+        if self.loader.parse_errors:
+            raise ProjectError("\n".join(f"{p}: {s.reason} {s.detail}" for p, s in self.loader.parse_errors.items()))
+        for d in self.loader.index.values():
+            if d.language != "6.1":
+                raise ProjectError(f"Expected Language 6.1 in {d.path}")
+        if db is None and project is not None:
+            state = self.project / ".uypocessor"
+            state.mkdir(exist_ok=True)
+            db = state / "workspace.db"
+        self.db = sqlite3.connect(db or ":memory:", timeout=15)
+        self.db.row_factory = sqlite3.Row
+        try:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS uypo_programs (
+                seq INTEGER PRIMARY KEY, seed TEXT UNIQUE NOT NULL, source TEXT NOT NULL,
+                pins TEXT NOT NULL, budget INTEGER NOT NULL, boot INTEGER NOT NULL
+            )""")
+            self._reset()
+            self._sync()
+            start = self.project / "start.uypo"
+            if project is not None and start.is_file():
+                source = start.read_text(encoding="utf-8-sig")
+                if not self.revision:
+                    result = self.execute(source, boot=True)
+                    if not result.ok:
+                        raise ProjectError(f"start.uypo: {result.stall}")
+                elif self.startup != source:
+                    raise ProjectError("start.uypo changed. Select a fresh --db to initialize a new workspace.")
+            elif project is not None and self.startup is not None:
+                raise ProjectError("The selected workspace requires its original start.uypo.")
+        except Exception:
+            self.db.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def close(self):
+        self.db.close()
+
+    @property
+    def workspace(self):
+        return self.loader.workspace
+
+    def _reset(self):
+        # Share only frozen ASTs. Replaying with fresh environments also restores
+        # closures, dictionaries, snapshot aliases and the identity of live instances.
+        indexed = self.loader
+        evaluator = UypoEvaluator(parser=self.parser, max_steps=self.max_steps)
+        self.loader = UypoLoader(indexed.search_paths, evaluator=evaluator)
+        self.loader.index = indexed.index
+        self.loader.by_name = indexed.by_name
+        self.revision = 0
+        self.startup = None
+
+    def _pins(self):
+        return {name: [mod.version, self.loader.index[name, mod.version].sha256]
+                for name, mod in self.workspace.modules.items()}
+
+    def _sync(self):
+        rows = self.db.execute("SELECT * FROM uypo_programs WHERE seq > ? ORDER BY seq", (self.revision,))
+        for row in rows:
+            pins = json.loads(row["pins"])
+            for name, (version, digest) in pins.items():
+                desc = self.loader.index.get((name, version))
+                if not desc or digest != desc.sha256:
+                    raise ProjectError(f"Missing or changed {name}@{version} at revision {row['seq']}. "
+                                       "Restore its original source or choose a fresh --db.")
+            parsed = self.parser.parse(row["source"], mode="Strict")
+            if not parsed.ok:
+                raise ProjectError(f"Cannot parse stored revision {row['seq']}.")
+            result = self._evaluate(parsed.program, row["seed"], row["budget"])
+            if not result.ok or self._pins() != pins:
+                raise ProjectError(f"Replay failed at revision {row['seq']}: {result.stall}")
+            if row["boot"]:
+                self.startup = row["source"]
+            self.revision = row["seq"]
+
+    def _evaluate(self, program, seed, budget):
+        evaluator = self.loader.evaluator
+        evaluator.max_steps = budget
+        try:
+            with stable_ids(seed):
+                value = evaluator.eval_program(program)
+            if isinstance(value, UypoStall):
+                return Result(False, stall=value.to_plain())
+            result = Result(True, to_plain_data(value), emitted=tuple(map(to_plain_data, self.workspace.host.emitted)))
+            # Fail before committing if a value cannot be returned by the JSON interface.
+            json.dumps((result.value, result.emitted), allow_nan=False)
+            return result
+        except RecursionError:
+            return Result(False, stall=UypoStall("Budget_Exceeded", "Call_Stack").to_plain())
+        except (ArithmeticError, LookupError, TypeError, ValueError) as exc:
+            return Result(False, stall=UypoStall("Evaluation_Error", "Processor", str(exc)).to_plain())
+        finally:
+            self.workspace.host.emitted.clear()
+
+    def execute(self, source, *, guided=False, preview=False, boot=False, expected_revision=None):
+        """Run one atomic submission. A preview never commits or publishes output."""
+        parsed = self.parser.parse(source, mode="Guided" if guided else "Strict")
+        if not parsed.ok:
+            return Result(False, stall=parsed.stall.to_uypo_dict(), revision=self.revision)
+        if not parsed.program.statements:
+            return Result(False, stall=UypoStall("Empty_Program").to_plain(), revision=self.revision)
+        if any(isinstance(s, DictionaryDecl) for s in parsed.program.statements):
+            return Result(False, stall=UypoStall("Import_Required", "Processor",
+                          "Place the dictionary under dictionaries/ and use Import.").to_plain(), revision=self.revision)
+
+        # Serialize writers, including two terminals opened against the same project.
+        dirty = True
+        try:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self._sync()
+                if expected_revision is not None and self.revision != expected_revision:
+                    dirty = False
+                    return Result(False, stall=UypoStall("Stale_Proposal", "Processor",
+                                  "The workspace changed. Request a new preview.").to_plain(), revision=self.revision)
+                if boot and self.revision:
+                    if self.startup != parsed.compiled_source:
+                        raise ProjectError("Workspace already initialized from another program.")
+                    dirty = False
+                    return Result(True, revision=self.revision)
+                # Preview and approval at the same revision must allocate the same
+                # identities, even if code branches on an instance or snapshot ID.
+                seed = uuid.uuid5(self._session, f"{self.revision}:{parsed.compiled_source}").hex
+                result = self._evaluate(parsed.program, seed, self.max_steps)
+                if result.ok and not preview:
+                    cursor = self.db.execute(
+                        "INSERT INTO uypo_programs(seed,source,pins,budget,boot) VALUES (?,?,?,?,?)",
+                        (seed, parsed.compiled_source, json.dumps(self._pins()), self.max_steps, int(boot)),
+                    )
+            if result.ok and not preview:
+                self.revision = cursor.lastrowid
+                if boot:
+                    self.startup = parsed.compiled_source
+                dirty = False
+            return replace(result, surface=parsed.surface, revision=self.revision,
+                           emitted=() if preview else result.emitted)
+        finally:
+            if dirty:
+                self._reset()
+                self._sync()
+
+    def run(self, path, *, preview=False):
+        return self.execute((self.project / path).read_text(encoding="utf-8-sig"), preview=preview)
+
+    def catalog(self):
+        return [{"name": d.name, "version": d.version, "exports": list(d.exports),
+                 "depends": [dep.module_name for dep in d.dependencies]}
+                for _, d in sorted(self.loader.index.items())]
+
+    def schema(self, *, max_chars=4800):
+        """Expose signatures for public bindings only, with their actual session names."""
+        modules = {}
+        names = []
+        for alias, value in self.workspace.root_env.bindings.items():
+            if isinstance(value, UypoModule):
+                modules[value.name] = set(value.exports)
+                names.append(f"{alias} = {value.name}@{value.version}")
+            elif isinstance(value, (FunctionDef, StructureDef)) and value.module_name in self.workspace.modules:
+                modules.setdefault(value.module_name, set()).add(value.name)
+                names.append(f"{alias} = {value.module_name}.{value.name}")
+            else:
+                names.append(f"{alias}: {self.loader.evaluator._value_type_name(value)}")
+        parts = [", ".join(names)]
+        for name, visible in modules.items():
+            module = self.workspace.modules[name]
+            desc = self.loader.index[name, module.version]
+            decl = next(s for s in desc.program.statements if isinstance(s, DictionaryDecl))
+            items = tuple(s for s in decl.items
+                          if (isinstance(s, RelationDecl) and s.target_path[0] in visible)
+                          or (isinstance(s, (StructureDecl, FunctionDecl)) and s.name in visible))
+            attrs = tuple((k, v) for k, v in decl.attrs if k in ("Version", "Requires"))
+            public = replace(decl, attrs=attrs, items=items)
+            program = replace(desc.program, statements=(public,))
+            parts.append(project_module_schemas(program, max_chars=max_chars))
+        return "\n".join(parts)[:max_chars]

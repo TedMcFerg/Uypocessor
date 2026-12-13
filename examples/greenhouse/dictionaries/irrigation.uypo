@@ -1,0 +1,34 @@
+// @uypo-kind: dictionary
+Dictionary Irrigation {
+    "Plan a watering run from a measured supply and a per-bed rate in liters."
+    Version = "1.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [Reservoir, Required]
+
+    Boundary {
+        Models = "A reservoir with a measured usable volume"
+        Does_Not_Grant = ["Sensor_Access", "Pump_Control"]
+    }
+
+    Structure Reservoir {
+        Liters: Number
+        Runs: Number = 0
+    }
+
+    Function Required(Beds: Number, Per_Bed: Number) -> Number : Pure {
+        Must Beds > 0 and Beds % 1 == 0 Else "Invalid_Beds"
+        Must Per_Bed > 0 Else "Invalid_Rate"
+        Beds * Per_Bed
+    }
+
+    Relation Reservoir.Water(Beds: Number, Per_Bed: Number) -> Number : Write {
+        Need := Required(Beds, Per_Bed)
+        Must Self.Liters >= Need Else "Insufficient_Water"
+        Self.Liters = Self.Liters - Need
+        Self.Runs = Self.Runs + 1
+        Self.Liters
+    }
+}

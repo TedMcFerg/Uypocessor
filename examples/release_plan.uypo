@@ -1,0 +1,10 @@
+// @uypo-kind: module
+Import Dependency_Planning@"1.0.0" as P
+Tasks := [
+    P.Task.New("publish", ["verify", "write notes"]),
+    P.Task.New("verify", ["build"]),
+    P.Task.New("write notes", ["choose version"]),
+    P.Task.New("build", ["choose version"]),
+    P.Task.New("choose version")
+]
+P.Plan(Tasks, Completed = ["choose version"])

@@ -1,4 +1,5 @@
 // @uypo-kind: test
+Import Dependency_Planning@"1.0.0" as Plan
 Import Test_Harness@"1.0.0" as T
 Import Computer_Basics@"1.0.0" as Basics
 Import Recursion@"0.1.0" as R
@@ -155,6 +156,20 @@ Suite.Add_Case(T.Test_Case.New("budget", "Over-budget attempts leave usage uncha
         T.Expect_Stall({ B.Record_Usage(Delta_Prompt = -1) }, "Invalid_Budget_Metric"),
         T.Assert_Eq([B.Used_Tool_Calls, B.Used_Prompt_Tokens, B.Used_Steps], [8, 10, 1]),
         T.Expect_Stall({ DB.Assert_Schema_Match((Schema_Version = "0.1.0")) }, "Schema_Version_Mismatch")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("graph", "Topological layers with explicit blocked states", {
+    A := Plan.Task.New("A")
+    B := Plan.Task.New("B", ["A"])
+    C := Plan.Task.New("C", ["A"])
+    D := Plan.Task.New("D", ["B", "C"])
+    Cycle := [Plan.Task.New("A", ["B"]), B]
+    [T.Assert_Eq(Plan.Plan([D, B, C, A]).Layers, [["A"], ["B", "C"], ["D"]]),
+        T.Assert_Eq(Plan.Plan([D, B, C, A], ["A", "B"]).Ready, ["C"]),
+        T.Assert_True(Plan.Plan([]).Complete),
+        T.Expect_Stall({ Plan.Plan(Cycle, ["A", "B"]) }, "Dependency_Cycle"),
+        T.Expect_Stall({ Plan.Plan([A, B, D]) }, "Missing_Dependency"),
+        T.Expect_Stall({ Plan.Plan([A, A]) }, "Duplicate_Task")]
 }))
 
 Report := Suite.Run_Suite()

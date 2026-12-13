@@ -1,0 +1,5 @@
+// @uypo-kind: module
+Import Irrigation@"1.0.0" as Garden
+Tank := Garden.Reservoir.New(Liters = 40)
+Beds := 6
+Rate := 3

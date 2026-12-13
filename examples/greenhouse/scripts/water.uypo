@@ -1,0 +1,4 @@
+// @uypo-kind: module
+Before := Tank.Snapshot(Label = "Before watering")
+Tank.Water(Beds, Rate)
+(Left = Tank.Liters, Runs = Tank.Runs, Changes = Tank.Diff(Before))

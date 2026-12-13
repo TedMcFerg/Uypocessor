@@ -1,0 +1,6 @@
+// @uypo-kind: test
+// The second operation should stall. The first one must roll back as well.
+Transaction {
+    Tank.Water(1, 1)
+    Tank.Water(100, Rate)
+}

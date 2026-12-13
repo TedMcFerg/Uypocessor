@@ -9,6 +9,7 @@ from uypocessor.uypo_writer import format_program
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = {
+    "Dependency_Planning": "1.0.0",
     "Character_Suit": "1.0.0",
     "Memory_Store": "1.0.0",
     "Emotions": "1.0.0",
@@ -84,7 +85,7 @@ class DictionaryLibrary(unittest.TestCase):
         report = self.loader.workspace.root_env.bindings.get("Report")
         self.assertTrue(receipt.ok, (receipt.stall, to_plain_data(report)))
         self.assertTrue(report.fields["All_Passed"])
-        self.assertGreaterEqual(report.fields["Total_Cases"], 12)
+        self.assertGreaterEqual(report.fields["Total_Cases"], 13)
 
     def test_farm_haven(self):
         receipt = self.loader.run_file(ROOT / "examples/farm_haven_fence.uypo")

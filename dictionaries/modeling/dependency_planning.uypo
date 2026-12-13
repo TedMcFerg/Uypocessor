@@ -1,0 +1,59 @@
+// @uypo-kind: dictionary
+Dictionary Dependency_Planning {
+    "Arrange tasks in dependency order and identify what can start now."
+    Version = "1.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [Task, Plan]
+
+    Boundary {
+        Models = "Prerequisites, completed tasks and independent groups in input order"
+        Does_Not_Grant = ["Task_Execution", "Resource_Reservation", "Time_Estimates"]
+    }
+
+    Structure Task : Read_Only {
+        ID: Text
+        Needs: List<Text> = []
+    }
+
+    Function Validate(Tasks: List<Task>, Completed: List<Text>) -> Boolean : Pure {
+        Must Type_Of(Tasks) == "List" and Type_Of(Completed) == "List" Else "Expected_List"
+        Must Tasks.All(T => T.Is(Task)) Else "Invalid_Task"
+        IDs := Tasks.Map(T => T.ID)
+        Must IDs.All(ID => ID.Trim() != "") Else "Empty_Task_ID"
+        Must IDs.Unique().Length() == IDs.Length() Else "Duplicate_Task"
+        Must Completed.All(ID => IDs.Contains(ID)) Else "Unknown_Completion"
+        Tasks.Each(T) {
+            Must T.Needs.All(ID => IDs.Contains(ID)) Else Stall(Reason = "Missing_Dependency", Detail = T.ID)
+            If Completed.Contains(T.ID) {
+                Must T.Needs.All(ID => Completed.Contains(ID)) Else "Incomplete_Prerequisites"
+            }
+        }
+        True
+    }
+
+    // Compute a full ordering first so a cycle cannot yield a partial plan.
+    Function Layers(Tasks: List<Task>, Done: List<Text>) -> List<Any> : Pure {
+        Pending := Tasks.Filter(T => not Done.Contains(T.ID))
+        Groups := []
+        While not Pending.Is_Empty() {
+            Available := Pending.Filter(T => T.Needs.All(ID => Done.Contains(ID))).Map(T => T.ID)
+            Must not Available.Is_Empty() Else Stall(Reason = "Dependency_Cycle",
+                Detail = Pending.Map(T => T.ID).Join(", "))
+            Groups = Groups.Append(Available)
+            Done = Done.Concat(Available)
+            Pending = Pending.Filter(T => not Done.Contains(T.ID))
+        }
+        Groups
+    }
+
+    Function Plan(Tasks: List<Task>, Completed: List<Text> = []) -> Record : Pure {
+        Validate(Tasks, Completed)
+        // Validate the whole graph even when completed tasks hide a cycle.
+        All_Layers := Layers(Tasks, [])
+        Remaining := If Completed.Is_Empty() { All_Layers } Else { Layers(Tasks, Completed) }
+        (Ready = Remaining.Get(0, []), Layers = Remaining, Complete = Remaining.Is_Empty())
+    }
+}
