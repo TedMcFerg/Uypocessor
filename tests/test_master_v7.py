@@ -240,11 +240,30 @@ class MasterV7(unittest.TestCase):
             self.assertTrue(p.execute("T.Delete()").ok)
             self.assertEqual(p.execute("Alias.Level").stall["reason"], "Deleted_Instance")
 
+    def test_original_master_pin_replays_without_changing_new_projects(self):
+        key = ("Master_Dictionary", "7.0.0")
+        query = 'M.Diagnose("6.1", "Open", "Call", "Instance", "Absent").Action'
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "prior.db"
+            with Processor(db=db) as old:
+                archive = UypoLoader([ROOT / "compat/master_dictionary_v7_6747a12.uypo"], parser=old.parser)
+                archive.scan()
+                old.loader.index[key] = archive.index[key]
+                old.loader.by_name[key[0]] = archive.by_name[key[0]]
+                self.assertTrue(old.execute('Import Master_Dictionary@"7.0.0" as M').ok)
+                self.assertEqual(old.execute(query).value, "Propagate_Stall")
+            with Processor(db=db) as reopened:
+                self.assertEqual(reopened.execute(query).value, "Propagate_Stall")
+                self.assertEqual(reopened.loader.index[key].sha256, archive.index[key].sha256)
+            with Processor() as new:
+                self.assertTrue(new.execute('Import Master_Dictionary@"7.0.0" as M').ok)
+                self.assertEqual(new.execute(query).value, "Suggest_Existing_Composition")
+
     def test_release_contract(self):
         with Processor() as p:
             demo = p.run(ROOT / "examples/master_v7.uypo")
             self.assertTrue(demo.ok, demo.stall)
-            self.assertEqual(demo.value["Legacy"], "Propagate_Stall")
+            self.assertEqual(demo.value["Legacy"], "Suggest_Existing_Composition")
             self.assertEqual(demo.value["Open"], "Request_Relation_Draft")
             source = (ROOT / "tests/v7_contract.uypo").read_text(encoding="utf-8")
             # Exercise the original draft cases against the released pin as well.
@@ -254,7 +273,7 @@ class MasterV7(unittest.TestCase):
             self.assertEqual(sum(len(case["Checks"]) for case in result.value["Results"]), 37)
             for version in ("6.0", "6.1", "7.0"):
                 verdict = p.execute(f'M.Diagnose("{version}", "Open", "Call", "Instance", "Absent")')
-                expected = "Request_Relation_Draft" if version == "7.0" else "Propagate_Stall"
+                expected = "Request_Relation_Draft" if version == "7.0" else "Suggest_Existing_Composition"
                 self.assertEqual(verdict.value["Action"], expected)
             known = p.execute('M.Diagnose("7.0", "Open", "Call", "Instance", "Callable", "Insufficient_Water")')
             self.assertEqual(known.value["Action"], "Propagate_Stall")

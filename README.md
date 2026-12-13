@@ -51,6 +51,16 @@ Bin.Level
 
 The range produces an uncertain assessment. The explicit outflow changes the level to 8. To import selected names, use `Import Systems@"0.1.0".{Stock, Flow}`. The console exposes only the chosen names. Aliases and transitive dependencies stay local to their import scope. If multiple versions are available, pin the one you want.
 
+## Diagnose a missing relation
+
+Run a lookup against the greenhouse in memory. This intentionally exits with status 1 because the relation is absent.
+
+```sh
+python -m uypocessor --project examples/greenhouse --db :memory: --language 7.0 --mode Open --eval "Tank.Can_Water(6, 3)" --json
+```
+
+The [resolver](uypocessor/relation_resolver.py) preserves the original stall. The additional [resolution](docs/master_dictionary_v7.md#capture-a-missing-operation) identifies `Irrigation.Reservoir.Can_Water` and recommends `Request_Relation_Draft`. No model runs or code gets installed.
+
 ## Input and review
 
 - Files and batch expressions use strict Uypocode by default. The console and `--guided --eval` also accept precise English such as `What is Tank.Liters?`. Loose shorthand such as `Structure Table : legs=4, top=flat` produces a deferred sketch.

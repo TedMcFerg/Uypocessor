@@ -1,0 +1,412 @@
+// @uypo-kind: dictionary
+// Uypocode Master Dictionary v7.0.0
+//
+// This dictionary defines the language contract as queryable Uypocode.
+// Version identifies the contract. Language identifies its source grammar.
+// The implementation deliberately uses forms shared by v6.0 and v6.1.
+// No declarations take effect until the caller imports or loads this file.
+//
+// Sections 0–4 describe the language shared with v6. Section 5 defines the
+// explicit review process for new behavior. HOST marks a responsibility
+// outside the authority of a dictionary. Decisions below are ordinary data.
+
+Dictionary Master_Dictionary {
+    "A contract for describing what exists, what may change and what is still unknown."
+    Version = "7.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [
+        Specification, Source_Profile, Check_Import, Vocabulary, Operations,
+        Resolution_Order, Lookup_Outcome, Effect_Allows, Check_Access,
+        Evaluation, Input_Policy, Route, Diagnose,
+        Relation_Request, Candidate, Check, Review, Required_Checks, Next_Step
+    ]
+
+    Boundary {
+        Models = "Language semantics, unresolved calls, evidence and review of a proposed relation"
+        Does_Not_Grant = [
+            "Empirical_Truth", "Host_Capabilities", "Model_Access", "Dynamic_Evaluation",
+            "Approval", "Registry_Write", "File_Write", "Automatic_Retry"
+        ]
+    }
+
+    // 0. Identity and authority
+    //
+    // A symbol has an owner, a version and a path. An alias changes spelling.
+    // An instance has a stable identity. Two instances with equal field values
+    // can still have different histories. A snapshot names one observed state.
+    //
+    // Registry   Published declarations are immutable at a given version.
+    // Workspace  Bindings, instances, open questions and local additions live here.
+    // Host       Owns concrete capabilities, identity, consent and persistence.
+    //
+    // HOST Resolve imports before registration. Pin all direct and transitive
+    // versions and source digests. An import exposes only its requested exports.
+    // Reject cycles, duplicate owners, unresolved exports and alias collisions
+    // atomically. A candidate cannot change the scope that gave rise to it.
+
+    Function Specification() -> Record : Pure {
+        (Name = "Uypocode", Target = "7.0.0", Source_Grammar = "6.1",
+            Source_Profiles = ["6.0", "6.1", "7.0"], Default_Mode = "Strict", Authorities = ["Registry", "Workspace", "Host"],
+            Canonical_Input = "Uypocode", Review_Unit = "One_Relation")
+    }
+
+    // 0.1 Compatibility
+    //
+    // Keep each program's source language separate from the versions of
+    // imported dictionaries. Loading this module never upgrades their pins.
+    // A legacy call continues to use its original receiver and failure path.
+    // Generation requires a deliberate choice of the v7 policy and Open mode.
+    // The 7.0 profile adds these policies using the current parser grammar.
+
+    Function Source_Profile(Language: Text) -> Record : Pure {
+        Must ["6.0", "6.1", "7.0"].Contains(Language) Else "Unsupported_Language"
+        (Language = Language, Legacy = Language != "7.0", Default_Mode = "Strict",
+            Supports_Sketch = Language != "6.0", Supports_Ranges = Language != "6.0",
+            Can_Request_Relation = Language == "7.0", Automatic_Installation = False)
+    }
+
+    // A dependency pin selects an exact definition. An omitted pin is safe
+    // only if there is one available version. A dependency never gives the
+    // caller direct access to another dictionary's private helpers.
+    Function Check_Import(Module_Name: Text, Versions: List<Text>, Pin: Text? = Null) -> Record : Pure {
+        Must Module_Name.Trim() != "" Else "Missing_Module_Name"
+        Must not Versions.Is_Empty() Else "Missing_Module"
+        Seen := []
+        Selected := ""
+        Versions.Each(V) {
+            Must V.Trim() != "" Else "Invalid_Version"
+            Must not Seen.Contains(V) Else "Duplicate_Module"
+            Seen = Seen.Append(V)
+            If Pin == Null or Pin == V { Selected = V }
+        }
+        Must Pin != Null or Versions.Length() == 1 Else "Ambiguous_Version"
+        Must Selected != "" Else "Version_Mismatch"
+        (Module_Name = Module_Name, Version = Selected)
+    }
+
+    // 1. Values and knowledge
+    //
+    // A Structure describes possible instances. A Dictionary declares shared
+    // vocabulary and its limits. A Function takes explicit inputs. A Relation
+    // also binds Self to a receiver. A Reference names a target. A Logic value
+    // carries its defining scope. Text remains data even when it resembles code.
+    //
+    // Null is an explicit value. An absent field is a lookup failure. A Sketch
+    // holds incomplete structure. Approx and Band retain uncertainty. Record
+    // the rule and evidence used to turn a range into an exact commitment.
+    // A Stall suspends a step. A Productive_Stall preserves an open question.
+    // A Semantic_Proposal describes a possibility. None establishes a fact.
+
+    Function Vocabulary() -> Record : Pure {
+        (Declarations = ["Dictionary", "Structure", "Function", "Relation"],
+            Values = ["Number", "Text", "Boolean", "Null", "List", "Record"],
+            Indirect = ["Reference", "Logic", "Callable"],
+            State = ["Instance", "Snapshot"],
+            Partial = ["Approx", "Band", "Sketch"],
+            Epistemic = ["Stall", "Productive_Stall", "Semantic_Proposal"])
+    }
+
+    // 1.1 Core operations
+    //
+    // Query the shared vocabulary without negotiating permissions or invoking
+    // an operation. These are the portable spellings, a subset
+    // of the methods supplied by a host. At requires a valid zero-based index.
+    // Append, Concat and Set produce new values. A Snapshot captures a state.
+    // A Diff compares that state with the receiver. Restore mutates it.
+
+    Function Operations(Kind: Text) -> List<Text> : Pure {
+        When Kind {
+            "Number" => ["Abs", "Round", "Min", "Max", "To_Text"]
+            "Text" => ["Length", "Lower", "Upper", "Trim", "Contains", "Starts_With",
+                "Ends_With", "Split", "Replace", "To_Number"]
+            "List" => ["Length", "Is_Empty", "Append", "Concat", "Contains", "At", "Join", "Each"]
+            "Record" => ["Has", "Get", "Set", "Keys", "Values"]
+            "Structure" => ["New"]
+            "Instance" => ["Is", "Inspect", "Snapshot", "Diff", "Restore", "Copy", "Delete", "With"]
+            "Recovery" => ["Try", "Must", "On_Stall"]
+            "Host" => ["Emit"]
+            "Workspace" => ["Stalls"]
+            Else => Stall(Reason = "Unknown_Operation_Group", Detail = Kind)
+        }
+    }
+
+    // 2. Names, calls and effects
+    //
+    // Resolve a receiver once. A bare name, a field read and a call have
+    // different syntax trees. Never infer a missing call from an error string.
+    // A call through an existing field requires a callable value. A bad call
+    // to a known member cannot fall through to relation generation.
+    //
+    // HOST An extension is visible only in the project that installed it.
+    // It cannot hide a field, inherited relation, existing extension or kernel
+    // operation. Reject collisions even when two signatures look compatible.
+
+    Function Resolution_Order(Form: Text) -> List<Text> : Pure {
+        When Form {
+            "Name" => ["Local", "Enclosing", "Module", "Direct_Import", "Core"]
+            "Member" => ["Propagate_Stall", "Reserved_Operation", "Field", "Declared_Relation",
+                "Inherited_Relation", "Project_Extension", "Classify_Miss"]
+            "Call" => ["Resolve_Receiver", "Resolve_Member", "Bind_Arguments",
+                "Check_Effects", "Check_Capabilities", "Invoke"]
+            Else => Stall(Reason = "Unknown_Resolution_Form", Detail = Form)
+        }
+    }
+
+    // HOST Supply the form from the syntax tree and the receiver kind from
+    // resolution. Member_State describes the result of lookup before invocation.
+    // Calling a known member may still fail its argument or capability checks.
+    // The v7 profile only considers extensions to known instance structures.
+
+    Function Lookup_Outcome(Form: Text, Receiver_Kind: Text, Member_State: Text) -> Text : Pure {
+        Must ["Member", "Call"].Contains(Form) Else "Unknown_Resolution_Form"
+        Must ["Unknown", "Instance", "Record", "Module", "Value"].Contains(Receiver_Kind) Else "Unknown_Receiver_Kind"
+        If Receiver_Kind == "Unknown" { Return "Unknown_Receiver" }
+        Must ["Absent", "Private", "Callable", "Value"].Contains(Member_State) Else "Unknown_Member_State"
+        If Member_State == "Private" { Return "Private_Symbol" }
+        If Member_State == "Value" and Form == "Call" { Return "Type_Mismatch" }
+        If Member_State != "Absent" { Return "Resolved" }
+        If Receiver_Kind == "Module" { Return "Missing_Export" }
+        If Form == "Member" { Return "Missing_Field" }
+        If Receiver_Kind == "Instance" { Return "Missing_Relation" }
+        "Unknown_Member"
+    }
+
+    // Pure operations depend on inputs. Read permits observing mutable state.
+    // Write permits mutation. External is an independent host requirement.
+    // A Write allowance cannot authorize a tool, and a tool grant cannot
+    // authorize Write. The first generated-relation trial admits Pure and Read.
+    // HOST Check the entire call graph, including callbacks and defaults.
+    // Opaque or unresolved effects cannot pass by assuming purity.
+
+    Function Effect_Allows(Ceiling: Text, Required: Text) -> Boolean : Pure {
+        Effects := ["Pure", "Read", "Write", "External"]
+        Must Effects.Contains(Ceiling) and Effects.Contains(Required) Else "Unknown_Effect"
+        If Required == "External" or Ceiling == "External" { Return False }
+        Required == "Pure" or Ceiling == "Write" or Ceiling == Required
+    }
+
+    // 2.1 Capabilities are orthogonal to mutation. Check both independently.
+    // A dictionary declares requirements. Only the host can attest to grants.
+    // Empty requirements describe an entirely local operation.
+
+    Function Check_Access(Ceiling: Text, Required: Text, Capabilities: List<Text>,
+        Grants: List<Text>, In_Transaction: Boolean = False) -> Boolean : Pure {
+        Must Effect_Allows(Ceiling, Required) Else "Effect_Violation"
+        Must not In_Transaction or Capabilities.Is_Empty() Else "External_In_Transaction"
+        Capabilities.Each(Token) {
+            Must Token.Trim() != "" and Grants.Contains(Token) Else "Missing_Capability"
+        }
+        True
+    }
+
+    // 3. Evaluation and recovery
+    //
+    // Bind with := and update with =. If, While and Must require Boolean
+    // decisions. When chooses the first match. Return exits a callable.
+    // Try ... On_Stall explicitly handles a suspended computation.
+    // A Transaction commits as a unit or restores its bindings, instance
+    // contents, aliases, captured scopes and snapshots. A failed submission
+    // cannot publish partial output. External actions stay outside a trial.
+    //
+    // HOST Preview on a disposable workspace at a known revision. Record the
+    // canonical program, pinned dependencies, evaluation budget and allocation
+    // seed for a commit. Replay uses the accepted source without another model
+    // request. A historical definition remains resolvable after a new release.
+
+    // Operators are ordered from tightest to loosest. The v6.1 range layer
+    // sits between arithmetic and comparisons. Parentheses take precedence.
+    // Do not test a range for truth. Resolve uncertainty deliberately.
+    // Logical operators short-circuit. A named argument is evaluated once.
+    // Missing arguments can use declared defaults. Duplicate arguments stall.
+
+    Function Evaluation() -> Record : Pure {
+        (Declare = ":=", Assign = "=", Receiver = "Self", Block_Input = "It",
+            Precedence = ["Postfix", "Unary", "Product", "Sum", "Range", "Compare", "not", "and", "or"],
+            Branch = ["If", "Else", "When"], Iterate = ["While", "Times", "Each", "Break", "Skip"],
+            Exit = ["Return"], Recover = ["Must", "Try", "On_Stall", "Transaction"],
+            Modes = ["Strict", "Guided", "Open"], Effects = ["Pure", "Read", "Write", "External"])
+    }
+
+    // 4. Surfaces and inference
+    //
+    // Canonical source and precise English share one meaning when they compile
+    // to the same program. Preserve the original input and span. A loose sketch
+    // describes a possibility. Free prose may require clarification.
+    //
+    // Route receives a *classified* observation from the host. For example,
+    // Tank.Liters is a read. Tank.Can_Water(6, 3) with a known Tank and no such
+    // member is a Missing_Relation. A failed Tank.Water(100, 3) is a failed
+    // precondition even if a model can invent an easier way to satisfy it.
+    // Guided can compose visible behavior. Open can request a new definition.
+    // Neither branch runs a model or commits anything by calling Route.
+
+    Function Input_Policy(Mode: Text, Surface: Text) -> Text : Pure {
+        Must ["Strict", "Guided", "Open"].Contains(Mode) Else "Unknown_Mode"
+        Must ["Canonical", "Precise_English", "Loose_Sketch", "Free_Prose"].Contains(Surface) Else "Unknown_Surface"
+        If Surface == "Canonical" { Return "Parse" }
+        If Mode == "Strict" { Return "Propagate_Stall" }
+        If Surface == "Precise_English" { Return "Compile_Then_Parse" }
+        If Surface == "Loose_Sketch" { Return "Preserve_Sketch" }
+        "Suggest_Existing_Composition"
+    }
+
+    Function Route(Mode: Text, Observation: Text) -> Text : Pure {
+        Must ["Strict", "Guided", "Open"].Contains(Mode) Else "Unknown_Mode"
+        If Observation == "Resolved" { Return "Evaluate" }
+        If ["Private_Symbol", "Missing_Export", "Unknown_Member", "Missing_Capability", "Read_Only_Mutation", "Type_Mismatch",
+            "Invalid_Arguments", "Precondition_Failed", "Budget_Exceeded"].Contains(Observation) {
+            Return "Propagate_Stall"
+        }
+        Must ["Unknown_Receiver", "Missing_Field", "Missing_Relation",
+            "Ambiguous_Input", "Free_Prose"].Contains(Observation) Else "Unknown_Observation"
+        If Mode == "Strict" { Return "Propagate_Stall" }
+        If Observation == "Missing_Relation" {
+            If Mode == "Open" { Return "Request_Relation_Draft" }
+            Return "Suggest_Existing_Composition"
+        }
+        If Observation == "Free_Prose" { Return "Suggest_Existing_Composition" }
+        "Request_Clarification"
+    }
+
+    // 4.1 Version-aware diagnosis
+    //
+    // Call this only after normal lookup. Original_Reason is the original
+    // diagnostic, including a domain-specific failure such as Insufficient_Water.
+    // A known call that failed during evaluation must not become a new definition.
+    // An old program can inspect the diagnosis without opting into new behavior.
+
+    Function Diagnose(Language: Text, Mode: Text, Form: Text, Receiver_Kind: Text,
+        Member_State: Text, Original_Reason: Text? = Null) -> Record : Pure {
+        Profile := Source_Profile(Language)
+        Outcome := Lookup_Outcome(Form, Receiver_Kind, Member_State)
+        Action := Route(Mode, Outcome)
+        If Original_Reason != Null {
+            Miss := ["Missing_Field", "Missing_Relation", "Unknown_Member", "Unknown_Method"].Contains(Original_Reason)
+            If Outcome == "Resolved" or not Miss { Action = "Propagate_Stall" }
+        }
+        If Profile.Legacy and Outcome != "Resolved" { Action = "Propagate_Stall" }
+        (Observation = Outcome, Original_Reason = Original_Reason, Action = Action)
+    }
+
+    // 5. From a missing call to a reusable relation
+    //
+    // First ask whether the existing vocabulary already expresses the intent.
+    // A new name is useful when the behavior has a reusable contract. State
+    // that contract before writing a candidate. Include a counterexample.
+    // The receiver type is qualified by its owning dictionary, never by
+    // a session alias or the particular instance that exposed the gap.
+
+    Structure Relation_Request : Read_Only {
+        Receiver_Type: Text
+        Member: Text
+        Call_Source: Text
+        Intent: Text
+        Example: Text
+        Counterexample: Text
+        Max_Effect: Text = "Read"
+    }
+
+    // HOST Generate the identity from the canonical declaration, request,
+    // test plan, origin, base revision and context. The context identifies
+    // the project, dictionary pins, visible symbols and capability profile.
+    // Rewriting a candidate creates a new identity and invalidates old checks.
+    // The host derives Effect from the parsed declaration and inspects its
+    // reachable operations. A candidate's own claims are never evidence.
+
+    Structure Candidate : Read_Only {
+        Candidate_ID: Text
+        Request: Relation_Request
+        Source: Text
+        Origin: Text
+        Effect: Text
+        Base_Revision: Number
+        Context_ID: Text
+    }
+
+    // A trial groups one complete run against fixed fixtures. A new run has
+    // its own identity even when the declaration is unchanged.
+    Structure Check : Read_Only {
+        Candidate_ID: Text
+        Trial_ID: Text
+        Kind: Text
+        Passed: Boolean
+        Evidence_ID: Text
+    }
+
+    Structure Review : Read_Only {
+        Candidate_ID: Text
+        Trial_ID: Text
+        Decision: Text
+        Reviewer: Text
+    }
+
+    // HOST Collect each result independently. A passing suite has at least
+    // one assertion. The counterexample can expect False or a specific stall.
+    // A read must leave the workspace unchanged, including through aliases.
+    // Pure also requires the result to be independent of mutable state.
+    // The replay check repeats the fixtures in a second fresh workspace.
+
+    Function Required_Checks(Effect: Text) -> List<Text> : Pure {
+        Must ["Pure", "Read"].Contains(Effect) Else "Unsupported_Draft_Effect"
+        Checks := ["Single_Declaration", "Signature", "No_Collision", "Effects",
+            "Example", "Counterexample", "No_Mutation", "Replay"]
+        If Effect == "Pure" { Return Checks.Append("Independent_Of_State") }
+        Checks
+    }
+
+    Function Validate_Relation_Candidate(C: Candidate) -> Boolean : Pure {
+        Must C.Is(Candidate) and C.Request.Is(Relation_Request) Else "Invalid_Candidate"
+        R := C.Request
+        Fields := [C.Candidate_ID, C.Source, C.Origin, C.Context_ID, R.Receiver_Type, R.Member,
+            R.Call_Source, R.Intent, R.Example, R.Counterexample]
+        Fields.Each(S) { Must S.Trim() != "" Else "Missing_Contract" }
+        Must R.Example.Trim() != R.Counterexample.Trim() Else "Repeated_Example"
+        Must C.Base_Revision >= 0 and C.Base_Revision % 1 == 0 Else "Invalid_Revision"
+        Must ["Pure", "Read"].Contains(R.Max_Effect) Else "Unsupported_Draft_Effect"
+        Must Effect_Allows(R.Max_Effect, C.Effect) Else "Effect_Exceeded"
+        True
+    }
+
+    // Advisory only. Check and Review values can be constructed by any caller.
+    // HOST Before installation verify evidence and reviewer identity from the
+    // host's own records, then recheck revision and context under the same lock.
+    // A decline closes this candidate. Never auto-run the triggering call.
+    // Publishing a new owner version requires separate review and explicit pins.
+
+    Function Next_Step(C: Candidate, Checks: List<Check>, Current_Revision: Number,
+        Current_Context: Text, Verdict: Review? = Null) -> Text : Pure {
+        Validate_Relation_Candidate(C)
+        Must Current_Revision >= 0 and Current_Revision % 1 == 0 Else "Invalid_Revision"
+        If Verdict != Null {
+            Must Verdict.Is(Review) and Verdict.Reviewer.Trim() != "" and Verdict.Trial_ID.Trim() != "" Else "Invalid_Review"
+            Must Verdict.Candidate_ID == C.Candidate_ID Else "Review_Mismatch"
+            Must ["Accept", "Reject"].Contains(Verdict.Decision) Else "Invalid_Review"
+            If Verdict.Decision == "Reject" { Return "Rejected" }
+        }
+        If Current_Revision != C.Base_Revision or Current_Context != C.Context_ID { Return "Stale" }
+        Required := Required_Checks(C.Effect)
+        Trial := ""
+        Kinds := []
+        Failed := False
+        Checks.Each(K) {
+            Must K.Is(Check) Else "Invalid_Check"
+            Must K.Candidate_ID == C.Candidate_ID Else "Evidence_Mismatch"
+            Must Required.Contains(K.Kind) and K.Evidence_ID.Trim() != "" Else "Invalid_Check"
+            If Trial == "" { Trial = K.Trial_ID }
+            Must Trial.Trim() != "" and K.Trial_ID == Trial Else "Mixed_Trials"
+            Must not Kinds.Contains(K.Kind) Else "Duplicate_Check"
+            Kinds = Kinds.Append(K.Kind)
+            If not K.Passed { Failed = True }
+        }
+        If Trial != "" and Verdict != Null {
+            Must Verdict.Trial_ID == Trial Else "Review_Mismatch"
+        }
+        If Failed { Return "Revise" }
+        If Kinds.Length() != Required.Length() { Return "Run_Checks" }
+        If Verdict == Null { Return "Request_Review" }
+        "Request_Installation"
+    }
+}

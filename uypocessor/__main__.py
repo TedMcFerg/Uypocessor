@@ -10,11 +10,15 @@ import sys
 from urllib.request import Request, urlopen
 
 from .processor import Processor, Result
+from .relation_resolver import LANGUAGES, MODES
 
 
 def display(result, use_json=False):
     if use_json:
-        print(json.dumps(asdict(result), ensure_ascii=False))
+        payload = asdict(result)
+        if result.resolution is None:
+            payload.pop("resolution")
+        print(json.dumps(payload, ensure_ascii=False))
     elif result.ok:
         for value in result.emitted:
             print(value)
@@ -23,6 +27,10 @@ def display(result, use_json=False):
     else:
         detail = result.stall
         print(f"{detail['reason']} — {detail.get('detail', '')}", file=sys.stderr)
+        if result.resolution is not None:
+            miss = result.resolution
+            print(f"{miss.observation} at {miss.span.line}:{miss.span.col} "
+                  f"({miss.receiver_type}.{miss.member}) — {miss.action}", file=sys.stderr)
         if detail.get("snippet"):
             print(detail["snippet"], file=sys.stderr)
     return 0 if result.ok else 1
@@ -122,6 +130,8 @@ def main(argv=None):
     parser.add_argument("--project", type=Path, help="Project directory with optional start.uypo and dictionaries/")
     parser.add_argument("--db", help="SQLite journal path. Use :memory: for a fresh session.")
     parser.add_argument("--dict-path", action="append", type=Path, default=[], help="Extra dictionary folder")
+    parser.add_argument("--language", choices=LANGUAGES, default="6.1", help="Caller language for missing-member diagnosis")
+    parser.add_argument("--mode", choices=MODES, default="Strict", help="Relation diagnosis policy (advisory only)")
     parser.add_argument("--max-steps", type=int, default=50000, help="Per-program evaluation budget")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--run", type=Path, help="Execute a strict file relative to the project")
@@ -150,7 +160,8 @@ def main(argv=None):
                     roots.append(local)
             with Processor(dictionary_paths=roots) as proc:
                 return display(Result(True, proc.catalog()), args.json)
-        with Processor(args.project, db=args.db, dictionary_paths=args.dict_path, max_steps=args.max_steps) as proc:
+        with Processor(args.project, db=args.db, dictionary_paths=args.dict_path, max_steps=args.max_steps,
+                       language=args.language, mode=args.mode) as proc:
             if args.schema:
                 result = Result(True, proc.schema(max_chars=12000), revision=proc.revision)
             elif args.run is not None:

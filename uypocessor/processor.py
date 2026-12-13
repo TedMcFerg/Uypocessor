@@ -10,6 +10,7 @@ from pathlib import Path
 from .evaluator import (
     FunctionDef, StructureDef, UypoEvaluator, UypoModule, UypoStall, stable_ids, to_plain_data,
 )
+from .relation_resolver import RelationResolver, Resolution
 from .uypo_loader import UypoLoader
 from .uypo_parser import DictionaryDecl, FunctionDecl, RelationDecl, StructureDecl, UypoParser
 from .uypo_writer import project_module_schemas
@@ -27,12 +28,15 @@ class Result:
     emitted: tuple = ()
     surface: str = "Canonical"
     revision: int = 0
+    resolution: Resolution | None = None
 
 
 class Processor:
     """One local project per database. Discard a failed evaluation before the next turn."""
 
-    def __init__(self, project=None, *, db=None, dictionary_paths=(), max_steps=50_000):
+    def __init__(self, project=None, *, db=None, dictionary_paths=(), max_steps=50_000,
+                 language="6.1", mode="Strict"):
+        self.resolver = RelationResolver(language, mode)
         self.project = Path(project or ".").resolve()
         if not self.project.is_dir():
             raise ProjectError(f"Missing project directory {self.project}")
@@ -100,7 +104,7 @@ class Processor:
         # Share only frozen ASTs. Replaying with fresh environments also restores
         # closures, dictionaries, snapshot aliases and the identity of live instances.
         indexed = self.loader
-        evaluator = UypoEvaluator(parser=self.parser, max_steps=self.max_steps)
+        evaluator = UypoEvaluator(parser=self.parser, max_steps=self.max_steps, resolver=self.resolver)
         self.loader = UypoLoader(indexed.search_paths, evaluator=evaluator)
         self.loader.index = indexed.index
         self.loader.by_name = indexed.by_name
@@ -111,12 +115,33 @@ class Processor:
         return {name: [mod.version, self.loader.index[name, mod.version].sha256]
                 for name, mod in self.workspace.modules.items()}
 
+    def _restore_master_pin(self, digest):
+        # Two v7 contract revisions share a version. Keep the earlier source
+        # outside discovery and select it only for an exact journal pin.
+        key = ("Master_Dictionary", "7.0.0")
+        if key[0] in self.workspace.modules:
+            return None
+        archive = Path(__file__).resolve().parents[1] / "compat/master_dictionary_v7_6747a12.uypo"
+        if not archive.is_file():
+            return None
+        history = UypoLoader([archive], parser=self.parser)
+        history.scan()
+        previous = history.index.get(key)
+        if previous is None or previous.sha256 != digest:
+            return None
+        self.loader.index[key] = previous
+        entries = self.loader.by_name[key[0]]
+        self.loader.by_name[key[0]] = [previous if d.version == key[1] else d for d in entries]
+        return previous
+
     def _sync(self):
         rows = self.db.execute("SELECT * FROM uypo_programs WHERE seq > ? ORDER BY seq", (self.revision,))
         for row in rows:
             pins = json.loads(row["pins"])
             for name, (version, digest) in pins.items():
                 desc = self.loader.index.get((name, version))
+                if (name, version) == ("Master_Dictionary", "7.0.0") and desc and desc.sha256 != digest:
+                    desc = self._restore_master_pin(digest)
                 if not desc or digest != desc.sha256:
                     raise ProjectError(f"Missing or changed {name}@{version} at revision {row['seq']}. "
                                        "Restore its original source or choose a fresh --db.")
@@ -137,7 +162,10 @@ class Processor:
             with stable_ids(seed):
                 value = evaluator.eval_program(program)
             if isinstance(value, UypoStall):
-                return Result(False, stall=value.to_plain())
+                resolution = value.resolution
+                if resolution is not None:
+                    resolution = replace(resolution, base_revision=self.revision)
+                return Result(False, stall=value.to_plain(), resolution=resolution)
             result = Result(True, to_plain_data(value), emitted=tuple(map(to_plain_data, self.workspace.host.emitted)))
             # Fail before committing if a value cannot be returned by the JSON interface.
             json.dumps((result.value, result.emitted), allow_nan=False)

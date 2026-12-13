@@ -27,6 +27,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from uypocessor.relation_resolver import RelationResolver, Resolution
 from uypocessor.uypo_parser import (
     ASTNode,
     ApproxExpr,
@@ -134,6 +135,8 @@ class UypoStall:
     detail: str = ""
     resume_hint: str = ""
     record_id: str = field(default_factory=lambda: f"stl-{_new_id()}")
+    # Host-only. Keep the v6 value, equality and serialized stall unchanged.
+    resolution: Resolution | None = field(default=None, repr=False, compare=False)
 
     def to_plain(self) -> dict[str, Any]:
         return {
@@ -289,6 +292,7 @@ class UypoReference:
 class UypoLogic:
     block: Block
     env: Env
+    resolver: RelationResolver = field(default_factory=RelationResolver, compare=False, repr=False)
 
     def to_plain(self) -> dict[str, Any]:
         return {"__uypo__": "Logic", "statements": len(self.block.statements)}
@@ -661,11 +665,13 @@ class UypoEvaluator:
         parser: UypoParser | None = None,
         import_resolver: Callable[[ImportStmt, Env], Any] | None = None,
         max_steps: int = 50_000,
+        resolver: RelationResolver | None = None,
     ) -> None:
         self.workspace = workspace or WorkspaceState()
         self.parser = parser or UypoParser()
         self.import_resolver = import_resolver
         self.max_steps = max_steps
+        self.resolver = resolver or RelationResolver()
 
         self._steps: int = 0
         self._frame_depth: int = 0
@@ -1321,7 +1327,8 @@ class UypoEvaluator:
                 )
             )
 
-    def _eval_expr(self, node: ASTNode, env: Env) -> Any:
+    def _eval_expr(self, node: ASTNode, env: Env, *,
+                   call_site: CallExpr | TrailingBlockExpr | None = None) -> Any:
         self._tick_step()
 
         if isinstance(node, NumberLit):
@@ -1348,7 +1355,7 @@ class UypoEvaluator:
         if isinstance(node, RecordLit):
             return UypoRecord({k: self._eval_expr(v, env) for k, v in node.fields})
         if isinstance(node, Block):
-            return UypoLogic(block=node, env=env)
+            return UypoLogic(block=node, env=env, resolver=self.resolver)
         if isinstance(node, RefExpr):
             if node.call_args is not None:
                 # A quoted v6 call is data. Never evaluate the receiver or arguments.
@@ -1458,11 +1465,12 @@ class UypoEvaluator:
 
         # --- Access, Indexing, Calls & Trailing Blocks ---
         if isinstance(node, AttrAccess):
-            return self._eval_attr(self._eval_expr(node.target, env), node.attr)
+            # Only the immediate callee is a call. In A.B.C(), B is a read.
+            return self._eval_attr(self._eval_expr(node.target, env), node.attr, call_site or node)
         if isinstance(node, IndexAccess):
             return self._eval_index(self._eval_expr(node.target, env), self._eval_expr(node.index, env))
         if isinstance(node, CallExpr):
-            return self._eval_call(node, env)
+            return self._eval_call(node, env, trailing=call_site if isinstance(call_site, TrailingBlockExpr) else None)
         if isinstance(node, TrailingBlockExpr):
             return self._eval_trailing_block(node, env)
 
@@ -1683,7 +1691,8 @@ class UypoEvaluator:
     # Attribute Access & Indexing
     # ------------------------------------------------------------------
 
-    def _eval_attr(self, target: Any, attr: str) -> Any:
+    def _eval_attr(self, target: Any, attr: str,
+                   site: AttrAccess | CallExpr | TrailingBlockExpr) -> Any:
         if attr == "Is":
             return BoundMethod(target, "Is")
 
@@ -1714,13 +1723,15 @@ class UypoEvaluator:
                 return BoundMethod(target, attr)
             if attr in ("Snapshot", "Diff", "Restore", "Inspect", "To_Record", "With", "Copy", "Delete"):
                 return BoundMethod(target, attr)
-            raise _StallSignal(
-                UypoStall(
-                    "Missing_Field",
-                    target.struct_def.qualified_name,
-                    f"Instance of '{target.struct_def.qualified_name}' has no field or relation '{attr}'.",
-                )
+            stall = UypoStall(
+                "Missing_Field", target.struct_def.qualified_name,
+                f"Instance of '{target.struct_def.qualified_name}' has no field or relation '{attr}'.",
             )
+            stall.resolution = self.resolver.capture(
+                target, site, effect=self._effect_stack[-1][0],
+                in_transaction=self._in_transaction, original_reason=stall.reason,
+            )
+            raise _StallSignal(stall)
 
         if isinstance(target, UypoRecord):
             if attr in target.fields:
@@ -1948,14 +1959,14 @@ class UypoEvaluator:
                         return False
                 return method_name == "All"
 
-        callee = self._eval_expr(node.target, env)
-        return self._invoke_resolved(callee, [UypoLogic(node.body, env)], {}, {}, env)
+        callee = self._eval_expr(node.target, env, call_site=node)
+        return self._invoke_resolved(callee, [UypoLogic(node.body, env, self.resolver)], {}, {}, env)
 
     # ------------------------------------------------------------------
     # Calls, Instantiation & Built-In Method Dispatch
     # ------------------------------------------------------------------
 
-    def _eval_call(self, node: CallExpr, env: Env) -> Any:
+    def _eval_call(self, node: CallExpr, env: Env, *, trailing: TrailingBlockExpr | None = None) -> Any:
         # v6 recovery suffixes must intercept the target stall before normal
         # member lookup. A successful call must not evaluate the fallback.
         if isinstance(node.callee, AttrAccess) and node.callee.attr in ("Try", "Must"):
@@ -1973,7 +1984,7 @@ class UypoEvaluator:
             detail = self._eval_expr(node.args[0].value, env) if node.args else "Requirement unmet."
             raise _StallSignal(UypoStall("Requirement_Unmet", "Must", str(detail)))
 
-        callee = self._eval_expr(node.callee, env)
+        callee = self._eval_expr(node.callee, env, call_site=trailing or node)
         pos: list[Any] = []
         named: dict[str, Any] = {}
         lambdas: dict[str, ASTNode] = {}
@@ -2059,12 +2070,15 @@ class UypoEvaluator:
         call_env = Env(parent=fdef.env, label=f"fn:{fdef.qualified_name}")
         prev_mod = self._current_module_name
         self._current_module_name = fdef.module_name
+        previous_resolver = self.resolver
         try:
+            self.resolver = previous_resolver.within(self.workspace.modules.get(fdef.module_name), fdef.decl.modifiers)
             self._bind_params(fdef.decl.params, pos, named, fdef.env, call_env, fdef.qualified_name)
             return self._eval_block(fdef.decl.body, call_env, new_scope=False)
         except _ReturnSignal as sig:
             return sig.value
         finally:
+            self.resolver = previous_resolver
             self._current_module_name = prev_mod
             self._pop_effect_frame()
 
@@ -2081,12 +2095,15 @@ class UypoEvaluator:
         call_env.declare("Self", receiver)
         prev_mod = self._current_module_name
         self._current_module_name = rdef.module_name
+        previous_resolver = self.resolver
         try:
+            self.resolver = previous_resolver.within(self.workspace.modules.get(rdef.module_name), rdef.decl.modifiers)
             self._bind_params(rdef.decl.params, pos, named, rdef.env, call_env, qual)
             return self._eval_block(rdef.decl.body, call_env, new_scope=False)
         except _ReturnSignal as sig:
             return sig.value
         finally:
+            self.resolver = previous_resolver
             self._current_module_name = prev_mod
             self._pop_effect_frame()
 
@@ -2147,7 +2164,9 @@ class UypoEvaluator:
         values: dict[str, Any] = {}
         prev_mod = self._current_module_name
         self._current_module_name = sdef.module_name
+        previous_resolver = self.resolver
         try:
+            self.resolver = previous_resolver.within(self.workspace.modules.get(sdef.module_name))
             for fname, fdecl in field_decls.items():
                 if fname in provided:
                     values[fname] = provided[fname]
@@ -2164,6 +2183,7 @@ class UypoEvaluator:
                         )
                     )
         finally:
+            self.resolver = previous_resolver
             self._current_module_name = prev_mod
 
         for name, field in field_decls.items():
@@ -2233,7 +2253,12 @@ class UypoEvaluator:
                 run_env.declare("It", pos[0])
             for k, v in named.items():
                 run_env.declare(k, v)
-            return self._eval_block(recv.block, run_env, new_scope=False)
+            previous_resolver = self.resolver
+            try:
+                self.resolver = previous_resolver.within(recv.resolver)
+                return self._eval_block(recv.block, run_env, new_scope=False)
+            finally:
+                self.resolver = previous_resolver
         if _is_number(recv):
             if name == "Abs":
                 return abs(recv)
