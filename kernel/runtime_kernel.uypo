@@ -1,0 +1,197 @@
+// @uypo-kind: dictionary
+// General processor kernel runtime loaded by the Uypocessor home folder.
+// Defines universal confidence routing, policy defaults, and a fallback
+// workspace note ledger for any .uypo program that does not load Narrative_Dictionary.
+Dictionary Kernel_Runtime {
+    "Universal Uypocessor kernel runtime: routing policy, guardrails, and fallback workspace ledger."
+    Version = "0.2.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [
+        Kernel_Policy,
+        Kernel_Ledger,
+        Default_Policy,
+        Classify_Proposal,
+        New_Ledger,
+        Valid_Note_Kind,
+        Valid_Note_Status
+    ]
+
+    Boundary {
+        Models = "General processor routing policy, proposal classification, and workspace note ledger"
+        Does_Not_Grant = ["Code_Execution", "LLM_Access", "File_IO", "Network_IO"]
+    }
+
+    Structure Kernel_Policy : Read_Only {
+        High_Threshold: Number = 0.80
+        Medium_Threshold: Number = 0.45
+        Max_Batch_Proposals: Number = 12
+        Defer_On_Block: Boolean = False
+        Require_Verified_Narration: Boolean = True
+    }
+
+    Structure Kernel_Ledger {
+        NextId: Number = 1
+        Notes: List = []
+    }
+
+    Function Default_Policy(Threshold: Number = 0.80) -> Kernel_Policy : Pure {
+        Must Type_Of(Threshold) == "Number" and Threshold >= 0 and Threshold <= 1 Else "Threshold_Out_Of_Range"
+        Medium := If Threshold > 0.45 { 0.45 } Else { Threshold / 2 }
+        Kernel_Policy.New(High_Threshold = Threshold, Medium_Threshold = Medium)
+    }
+
+    Function New_Ledger() -> Kernel_Ledger : Pure {
+        Kernel_Ledger.New()
+    }
+
+    Function Valid_Note_Kind(Kind: Text) -> Boolean : Pure {
+        Key := Kind.Trim().Lower()
+        ["outcome", "open_thread", "observation", "world_fact", "stall"].Contains(Key)
+    }
+
+    Function Valid_Note_Status(Status: Text) -> Boolean : Pure {
+        Key := Status.Trim().Lower()
+        ["open", "revisited", "noted", "resolved", "superseded"].Contains(Key)
+    }
+
+    // Advisory routing policy for hybrid Option C proposals.
+    // Structural extensions ("extend" / "build") always require isolated validation
+    // and high confidence; low confidence defers to a non-blocking open_thread note.
+    Function Classify_Proposal(Confidence: Number, Choice: Text, Policy: Kernel_Policy = Kernel_Policy.New()) -> Record : Pure {
+        Must Type_Of(Confidence) == "Number" and Confidence >= 0 and Confidence <= 1 Else "Confidence_Out_Of_Range"
+        Kind := Choice.Trim().Lower()
+        Must ["play", "improvise", "note", "extend", "build", "eval"].Contains(Kind) Else "Unknown_Choice"
+        Structural := Kind == "extend" or Kind == "build"
+        If Confidence >= Policy.High_Threshold {
+            Return (
+                Band = "high",
+                Choice = Kind,
+                Decision = If Structural { "validate_and_commit" } Else { "execute" }
+            )
+        }
+        If Confidence >= Policy.Medium_Threshold {
+            Return (
+                Band = "medium",
+                Choice = Kind,
+                Decision = If Structural { "defer_stall" } Else { "execute_with_note" }
+            )
+        }
+        (Band = "low", Choice = Kind, Decision = "defer_stall")
+    }
+
+    Relation Kernel_Ledger.AddNote(Kind: Text, Summary: Text, Subject: Text? = Null,
+                                   Day: Number = 0, Status: Text = "open",
+                                   Feedback: Text = "") -> Record : Write {
+        CleanKind := Kind.Trim().Lower()
+        CleanStatus := Status.Trim().Lower()
+        CleanSummary := Summary.Trim()
+        Must Valid_Note_Kind(CleanKind) Else "Unknown workspace note kind."
+        Must Valid_Note_Status(CleanStatus) Else "Unknown workspace note status."
+        Must CleanSummary != "" Else "Workspace note summary cannot be empty."
+        Must Day >= 0 Else "Day cannot be negative."
+        NoteId := "note-" + Self.NextId.To_Text()
+        Self.NextId = Self.NextId + 1
+        Entry := (
+            Id = NoteId,
+            Kind = CleanKind,
+            Status = CleanStatus,
+            Summary = CleanSummary,
+            Subject = Subject,
+            Day = Day,
+            Revisits = 0,
+            Feedback = Feedback.Trim()
+        )
+        Self.Notes = Self.Notes.Append(Entry)
+        Entry
+    }
+
+    Relation Kernel_Ledger.RevisitNote(NoteId: Text, Summary: Text = "", Feedback: Text = "") -> Record : Write {
+        Target := NoteId.Trim()
+        Updated := []
+        Result := ()
+        Found := False
+        Self.Notes.Each(Item) {
+            If Item.Id == Target {
+                NextSummary := If Summary.Trim() != "" { Summary.Trim() } Else { Item.Summary }
+                NextFeedback := If Feedback.Trim() != "" { Feedback.Trim() } Else { Item.Feedback }
+                Revised := Item.Set("Status", "revisited").Set("Summary", NextSummary).Set("Feedback", NextFeedback).Set("Revisits", Item.Revisits + 1)
+                Updated = Updated.Append(Revised)
+                Result = Revised
+                Found = True
+            } Else {
+                Updated = Updated.Append(Item)
+            }
+        }
+        Must Found Else "Unknown workspace note ID."
+        Self.Notes = Updated
+        Result
+    }
+
+    Relation Kernel_Ledger.ResolveNote(NoteId: Text, Resolution: Text = "", Feedback: Text = "") -> Record : Write {
+        Target := NoteId.Trim()
+        Updated := []
+        Result := ()
+        Found := False
+        Self.Notes.Each(Item) {
+            If Item.Id == Target {
+                NextSummary := If Resolution.Trim() != "" { Resolution.Trim() } Else { Item.Summary }
+                NextFeedback := If Feedback.Trim() != "" { Feedback.Trim() } Else { Item.Feedback }
+                Closed := Item.Set("Status", "resolved").Set("Summary", NextSummary).Set("Feedback", NextFeedback)
+                Updated = Updated.Append(Closed)
+                Result = Closed
+                Found = True
+            } Else {
+                Updated = Updated.Append(Item)
+            }
+        }
+        Must Found Else "Unknown workspace note ID."
+        Self.Notes = Updated
+        Result
+    }
+
+    Relation Kernel_Ledger.OpenNotes() -> List : Read {
+        Open := []
+        Self.Notes.Each(Item) {
+            If Item.Status == "open" or Item.Status == "revisited" {
+                Open = Open.Append(Item)
+            }
+        }
+        Open
+    }
+
+    Relation Kernel_Ledger.WorldFacts() -> List : Read {
+        Facts := []
+        Self.Notes.Each(Item) {
+            If Item.Kind == "world_fact" and Item.Status != "superseded" {
+                Facts = Facts.Append(Item)
+            }
+        }
+        Facts
+    }
+
+    Relation Kernel_Ledger.RecentNotes(Limit: Number = 8) -> List : Read {
+        Must Limit >= 0 Else "Limit cannot be negative."
+        Total := Self.Notes.Length()
+        If Limit == 0 or Total == 0 { Return [] }
+        Start := If Total > Limit { Total - Limit } Else { 0 }
+        Recent := []
+        Idx := 0
+        Self.Notes.Each(Item) {
+            If Idx >= Start { Recent = Recent.Append(Item) }
+            Idx = Idx + 1
+        }
+        Recent
+    }
+
+    Relation Kernel_Ledger.SummarySnapshot(Limit: Number = 8) -> Record : Read {
+        (
+            Open = Self.OpenNotes(),
+            Facts = Self.WorldFacts(),
+            Recent = Self.RecentNotes(Limit),
+            Total = Self.Notes.Length()
+        )
+    }
+}

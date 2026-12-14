@@ -1,0 +1,45 @@
+{
+  "kernel_version": "0.2.0",
+  "protocol_version": "0.2.0",
+  "language": "Uypocode",
+  "supported_languages": ["6.0", "6.1", "7.0"],
+  "name": "Uypocessor General Kernel",
+  "description": "Self-contained processor kernel defining general Uypocode execution, hybrid LLM adjudication, ground-truth verification, and non-blocking workspace note revisiting.",
+  "kernel_module": "kernel/runtime_kernel.uypo",
+  "dictionary_paths": [
+    "dictionaries"
+  ],
+  "workspace_dir": "workspace",
+  "default_workspace": "workspace/default.db",
+  "llm": {
+    "provider": "ollama",
+    "model": "ornith-1.5:9b",
+    "context_window": 4096,
+    "max_output_tokens": 768,
+    "timeout_seconds": 300,
+    "temperature": 0.2,
+    "confidence_threshold": 0.8
+  },
+  "pipeline": {
+    "mode": "hybrid_option_c",
+    "verify_narration_against_committed_state": true,
+    "revisit_open_notes_after_turn": true,
+    "defer_on_block_default": false,
+    "max_batch_proposals": 12,
+    "max_steps": 50000,
+    "max_chunk_passes": 6
+  },
+  "prompts": {
+    "adjudicate": "prompts/adjudicate.md",
+    "narrate": "prompts/narrate.md",
+    "revisit_notes": "prompts/revisit_notes.md",
+    "digest_chunk": "prompts/digest_chunk.md"
+  },
+  "guardrails": [
+    "Uypocode is ground truth: narration must reflect only committed, blocked, or deferred workspace results.",
+    "Never bypass world invariants (CheckImprovise, ActionRule, CheckBuild) with raw field overwrites.",
+    "Isolate and validate any generated Uypocode extension before mutating the active workspace.",
+    "Persist workspace changes atomically per turn and per open-note update.",
+    "Ground all vocabulary, entities, actions, and constraints in the loaded workspace and dictionaries."
+  ]
+}

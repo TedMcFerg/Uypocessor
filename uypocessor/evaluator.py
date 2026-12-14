@@ -16,6 +16,7 @@ from itertools import count
 import hashlib
 import json
 import math
+import string
 import sys
 import uuid
 from dataclasses import dataclass, field
@@ -253,6 +254,7 @@ class UypoSketch:
     fields: dict[str, Any]
     docstring: str | None = None
     sketch_id: str = field(default_factory=lambda: f"sk-{_new_id()}")
+    created_frame_depth: int = field(default=0, repr=False, compare=False)
 
     def to_plain(self) -> dict[str, Any]:
         return {
@@ -332,29 +334,34 @@ class UypoSnapshot:
 class Env:
     """Lexically scoped variable environment with snapshot/rollback support."""
 
-    def __init__(self, parent: Env | None = None, *, label: str = "") -> None:
+    def __init__(self, parent: Env | None = None, *, label: str = "", frame_depth: int = 0) -> None:
         self.parent = parent
         self.label = label
+        self.frame_depth = frame_depth
         self.bindings: dict[str, Any] = {}
 
     def declare(self, name: str, value: Any) -> None:
         self.bindings[name] = value
 
-    def lookup(self, name: str) -> tuple[bool, Any]:
+    def locate(self, name: str) -> Env | None:
         cur: Env | None = self
         while cur is not None:
             if name in cur.bindings:
-                return True, cur.bindings[name]
+                return cur
             cur = cur.parent
+        return None
+
+    def lookup(self, name: str) -> tuple[bool, Any]:
+        owner = self.locate(name)
+        if owner is not None:
+            return True, owner.bindings[name]
         return False, None
 
     def assign(self, name: str, value: Any) -> bool:
-        cur: Env | None = self
-        while cur is not None:
-            if name in cur.bindings:
-                cur.bindings[name] = value
-                return True
-            cur = cur.parent
+        owner = self.locate(name)
+        if owner is not None:
+            owner.bindings[name] = value
+            return True
         return False
 
     def snapshot_chain(self) -> list[tuple[Env, dict[str, Any]]]:
@@ -583,9 +590,18 @@ def uypo_equals(a: Any, b: Any) -> bool:
     return type(a) is type(b) and a == b
 
 
-def _snapshot_encode(val: Any, scopes: dict[Env, dict[str, Any]] | None = None) -> Any:
-    """Copy fields, retaining instance handles and transaction-local closure identity."""
+def _snapshot_encode(
+    val: Any,
+    scopes: dict[Env, dict[str, Any]] | None = None,
+    sketches: dict[int, tuple[UypoSketch, dict[str, Any]]] | None = None,
+) -> Any:
+    """Copy fields, retaining instance handles and transaction-local closure/sketch identity."""
     if val is None or isinstance(val, (bool, int, float, str)):
+        return val
+    if isinstance(
+        val,
+        (UypoModule, StructureDef, FunctionDef, RelationDef, WorkspaceState, HostBridge),
+    ):
         return val
     if isinstance(val, UypoLogic) and scopes is not None:
         # A copied closure would read a detached workspace after rollback.
@@ -596,19 +612,69 @@ def _snapshot_encode(val: Any, scopes: dict[Env, dict[str, Any]] | None = None) 
             scope = scope.parent
         return val
     if isinstance(val, list):
-        return [_snapshot_encode(x, scopes) for x in val]
+        return [_snapshot_encode(x, scopes, sketches) for x in val]
     if isinstance(val, UypoRecord):
-        return UypoRecord({k: _snapshot_encode(v, scopes) for k, v in val.fields.items()})
+        return UypoRecord({k: _snapshot_encode(v, scopes, sketches) for k, v in val.fields.items()})
     if isinstance(val, UypoSketch):
+        if sketches is not None:
+            key = id(val)
+            if key not in sketches:
+                saved_fields: dict[str, Any] = {}
+                sketches[key] = (val, saved_fields)
+                for k, v in val.fields.items():
+                    saved_fields[k] = _snapshot_encode(v, scopes, sketches)
+            return val
         return UypoSketch(
             name=val.name,
-            fields={k: _snapshot_encode(v, scopes) for k, v in val.fields.items()},
+            fields={k: _snapshot_encode(v, scopes, sketches) for k, v in val.fields.items()},
             docstring=val.docstring,
             sketch_id=val.sketch_id,
+            created_frame_depth=val.created_frame_depth,
         )
     if isinstance(val, UypoInstance):
         return val
     return copy.deepcopy(val)
+
+
+def _scan_tx_handles(
+    val: Any,
+    scopes: dict[Env, dict[str, Any]],
+    sketches: dict[int, tuple[UypoSketch, dict[str, Any]]],
+    seen: set[int],
+) -> None:
+    """Capture closure scopes and sketch fields reachable from transaction roots."""
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return
+    obj_id = id(val)
+    if obj_id in seen:
+        return
+    seen.add(obj_id)
+    if isinstance(val, UypoLogic):
+        scope: Env | None = val.env
+        while scope is not None and scope not in scopes:
+            saved = dict(scope.bindings)
+            scopes[scope] = saved
+            for bound_val in saved.values():
+                _scan_tx_handles(bound_val, scopes, sketches, seen)
+            scope = scope.parent
+        return
+    if isinstance(val, UypoSketch):
+        if obj_id not in sketches:
+            saved_fields: dict[str, Any] = {}
+            sketches[obj_id] = (val, saved_fields)
+            for k, v in val.fields.items():
+                saved_fields[k] = _snapshot_encode(v, scopes, sketches)
+                _scan_tx_handles(v, scopes, sketches, seen)
+        return
+    if isinstance(val, list):
+        for item in val:
+            _scan_tx_handles(item, scopes, sketches, seen)
+    elif isinstance(val, UypoRecord):
+        for item in val.fields.values():
+            _scan_tx_handles(item, scopes, sketches, seen)
+    elif isinstance(val, UypoInstance):
+        for item in val.fields.values():
+            _scan_tx_handles(item, scopes, sketches, seen)
 
 
 def to_plain_data(val: Any, *, _seen: set[str] | None = None) -> Any:
@@ -679,6 +745,7 @@ class UypoEvaluator:
 
         self._steps: int = 0
         self._frame_depth: int = 0
+        self._frame_seq: int = 0
         self._in_transaction: bool = False
         self._effect_stack: list[tuple[str, int]] = [("Write", 0)]
         self._current_module_name: str = "__workspace__"
@@ -812,13 +879,30 @@ class UypoEvaluator:
         self.workspace.productive_stalls.append(ps)
         return ps
 
+    def _require_number(self, val: Any, source: str) -> int | float:
+        if not _is_number(val) or not math.isfinite(val):
+            raise _StallSignal(UypoStall("Type_Error", source, f"{source} requires a finite Number."))
+        return val
+
+    def _require_int(self, val: Any, source: str) -> int:
+        if not _is_number(val) or not math.isfinite(val) or int(val) != val:
+            raise _StallSignal(UypoStall("Type_Error", source, f"{source} requires an integer Number."))
+        return int(val)
+
+    def _require_orderable(self, items: Sequence[Any], source: str) -> Sequence[Any]:
+        if not items:
+            raise _StallSignal(UypoStall("Invalid_Arguments", source, f"{source} requires at least one value."))
+        if all(_is_number(x) for x in items) or all(isinstance(x, str) for x in items):
+            return items
+        raise _StallSignal(UypoStall("Type_Error", source, f"{source} requires comparable Numbers or Texts."))
+
     def _builtin_semantic_proposal(self, pos: list[Any], named: dict[str, Any]) -> UypoSemanticProposal:
         # Older proposal records carry a quoted Candidate and a confidence
         # label. Preserve the label without treating it as an approval score.
         content = named.get("Content", named.get("Candidate", pos[0] if pos else None))
         conf = named.get("Confidence", pos[1] if len(pos) > 1 else 0.0)
         if not (isinstance(conf, str) and conf.lower() in ("low", "medium", "high")):
-            conf = float(conf)
+            conf = float(self._require_number(conf, "Semantic_Proposal"))
         rationale = str(named.get("Rationale", pos[2] if len(pos) > 2 else ""))
         prop = UypoSemanticProposal(content=content, confidence=conf, rationale=rationale,
                                     source_text=str(named.get("Source_Text", "")))
@@ -827,13 +911,19 @@ class UypoEvaluator:
 
     def _builtin_approx(self, pos: list[Any], named: dict[str, Any]) -> UypoApprox:
         if "Low" in named and "High" in named:
-            return UypoApprox.from_range(float(named["Low"]), float(named["High"]))
+            lo = float(self._require_number(named["Low"], "Approx"))
+            hi = float(self._require_number(named["High"], "Approx"))
+            return UypoApprox.from_range(lo, hi)
         if "Center" in named and "Spread" in named:
-            return UypoApprox.from_spread(float(named["Center"]), float(named["Spread"]))
+            center = float(self._require_number(named["Center"], "Approx"))
+            spread = float(self._require_number(named["Spread"], "Approx"))
+            return UypoApprox.from_spread(center, spread)
         if len(pos) == 2:
-            return UypoApprox.from_spread(float(pos[0]), float(pos[1]))
+            center = float(self._require_number(pos[0], "Approx"))
+            spread = float(self._require_number(pos[1], "Approx"))
+            return UypoApprox.from_spread(center, spread)
         if len(pos) == 1 and _is_number(pos[0]):
-            return UypoApprox.from_approx(float(pos[0]))
+            return UypoApprox.from_approx(float(self._require_number(pos[0], "Approx")))
         raise _StallSignal(
             UypoStall("Invalid_Approx_Args", "Approx", "Expected (Center, Spread), (Low, High), or Number.")
         )
@@ -841,11 +931,13 @@ class UypoEvaluator:
     def _builtin_band(self, pos: list[Any], named: dict[str, Any]) -> UypoBand:
         label = str(named.get("Label", pos[0] if len(pos) > 0 else "Unnamed"))
         if "Low" in named and "High" in named:
-            lo, hi = float(named["Low"]), float(named["High"])
+            lo = float(self._require_number(named["Low"], "Band"))
+            hi = float(self._require_number(named["High"], "Band"))
         elif len(pos) == 2 and isinstance(pos[1], UypoApprox):
             lo, hi = pos[1].low, pos[1].high
         elif len(pos) >= 3:
-            lo, hi = float(pos[1]), float(pos[2])
+            lo = float(self._require_number(pos[1], "Band"))
+            hi = float(self._require_number(pos[2], "Band"))
         else:
             raise _StallSignal(
                 UypoStall("Invalid_Band_Args", "Band", "Band requires Label plus Low and High bounds.")
@@ -858,20 +950,58 @@ class UypoEvaluator:
         if not pos:
             return ""
         tpl = str(pos[0])
+        args = pos[1:]
+        auto_idx = 0
+        out: list[str] = []
         try:
-            return tpl.format(*pos[1:], **named)
+            for literal, field_name, format_spec, conversion in string.Formatter().parse(tpl):
+                if literal:
+                    out.append(literal)
+                if field_name is None:
+                    continue
+                if conversion is not None:
+                    return tpl
+                if field_name == "":
+                    if auto_idx >= len(args):
+                        return tpl
+                    val = args[auto_idx]
+                    auto_idx += 1
+                elif field_name.isdigit():
+                    idx = int(field_name)
+                    if idx < 0 or idx >= len(args):
+                        return tpl
+                    val = args[idx]
+                elif field_name.isidentifier():
+                    if field_name not in named:
+                        return tpl
+                    val = named[field_name]
+                else:
+                    # Reject attribute/index traversal such as {0.__class__} or {0[key]}.
+                    return tpl
+                if format_spec:
+                    if "{" in format_spec or "}" in format_spec:
+                        return tpl
+                    if _is_number(val) or isinstance(val, str):
+                        out.append(format(val, format_spec))
+                    else:
+                        out.append(format(self._format_text_val(val), format_spec))
+                else:
+                    out.append(self._format_text_val(val))
+            return "".join(out)
         except Exception:
             return tpl
 
     def _builtin_min(self, pos: list[Any], _named: dict[str, Any]) -> Any:
         if not pos:
             raise _StallSignal(UypoStall("Invalid_Arguments", "Min", "Min requires at least one value."))
-        return min(pos[0]) if len(pos) == 1 and isinstance(pos[0], list) else min(pos)
+        items = pos[0] if len(pos) == 1 and isinstance(pos[0], list) else pos
+        return min(self._require_orderable(items, "Min"))
 
     def _builtin_max(self, pos: list[Any], _named: dict[str, Any]) -> Any:
         if not pos:
             raise _StallSignal(UypoStall("Invalid_Arguments", "Max", "Max requires at least one value."))
-        return max(pos[0]) if len(pos) == 1 and isinstance(pos[0], list) else max(pos)
+        items = pos[0] if len(pos) == 1 and isinstance(pos[0], list) else pos
+        return max(self._require_orderable(items, "Max"))
 
     def _builtin_abs(self, pos: list[Any], _named: dict[str, Any]) -> Any:
         if len(pos) != 1 or not _is_number(pos[0]):
@@ -881,7 +1011,7 @@ class UypoEvaluator:
     def _builtin_round(self, pos: list[Any], _named: dict[str, Any]) -> Any:
         if not pos or not _is_number(pos[0]):
             raise _StallSignal(UypoStall("Type_Error", "Round", "Round requires a Number."))
-        digits = int(pos[1]) if len(pos) > 1 else 0
+        digits = self._require_int(pos[1], "Round") if len(pos) > 1 else 0
         return round(pos[0], digits) if digits > 0 else round(pos[0])
 
     def _builtin_len(self, pos: list[Any], _named: dict[str, Any]) -> int:
@@ -928,6 +1058,20 @@ class UypoEvaluator:
         if inst.instance_id not in self.workspace.instances:
             raise _StallSignal(UypoStall("Deleted_Instance", inst.struct_def.qualified_name, inst.instance_id))
 
+    def _current_frame_id(self) -> int:
+        return self._effect_stack[-1][1]
+
+    def _check_effect_writable(self, created_frame: int, target_desc: str) -> None:
+        for cur_effect, effect_frame in reversed(self._effect_stack):
+            if cur_effect in ("Pure", "Read") and created_frame < effect_frame:
+                raise _StallSignal(
+                    UypoStall(
+                        reason="Effect_Violation",
+                        source="Evaluator",
+                        detail=f"Cannot mutate pre-existing {target_desc} inside :{cur_effect} scope.",
+                    )
+                )
+
     def _check_instance_writable(self, inst: UypoInstance, attr: str) -> None:
         self._require_live(inst)
         if inst.struct_def.read_only:
@@ -938,15 +1082,7 @@ class UypoEvaluator:
                     detail=f"Cannot mutate '{attr}' on Read_Only structure '{inst.struct_def.qualified_name}'.",
                 )
             )
-        cur_effect, effect_depth = self._effect_stack[-1]
-        if cur_effect in ("Pure", "Read") and inst.created_frame_depth < effect_depth:
-            raise _StallSignal(
-                UypoStall(
-                    reason="Effect_Violation",
-                    source="Evaluator",
-                    detail=f"Cannot mutate pre-existing '{inst.struct_def.name}.{attr}' inside :{cur_effect} scope.",
-                )
-            )
+        self._check_effect_writable(inst.created_frame_depth, f"'{inst.struct_def.name}.{attr}'")
 
     def _check_external_allowed(self, capability: str, source: str) -> None:
         if self._in_transaction:
@@ -992,7 +1128,12 @@ class UypoEvaluator:
 
         if isinstance(node, SketchDecl):
             fields = {k: self._eval_expr(v, env) for k, v in node.fields}
-            sk = UypoSketch(name=node.name, fields=fields, docstring=node.docstring)
+            sk = UypoSketch(
+                name=node.name,
+                fields=fields,
+                docstring=node.docstring,
+                created_frame_depth=self._current_frame_id(),
+            )
             env.declare(node.name, sk)
             return sk
 
@@ -1074,7 +1215,7 @@ class UypoEvaluator:
             env.declare(name, value)
 
     def _eval_dictionary_decl(self, decl: DictionaryDecl, enclosing_env: Env) -> UypoModule:
-        mod_env = Env(parent=enclosing_env, label=f"module:{decl.name}")
+        mod_env = Env(parent=enclosing_env, label=f"module:{decl.name}", frame_depth=self._current_frame_id())
         version = "1.0.0"
         language = "6.1"
         mode = "Guided"
@@ -1262,7 +1403,8 @@ class UypoEvaluator:
         val = self._eval_expr(stmt.value, env)
 
         if isinstance(stmt.target, VarRef):
-            if not env.assign(stmt.target.name, val):
+            owner = env.locate(stmt.target.name)
+            if owner is None:
                 raise _StallSignal(
                     UypoStall(
                         "Undefined_Symbol",
@@ -1270,6 +1412,8 @@ class UypoEvaluator:
                         f"Cannot rebind undeclared variable '{stmt.target.name}'; use ':=' to declare.",
                     )
                 )
+            self._check_effect_writable(owner.frame_depth, f"variable '{stmt.target.name}'")
+            owner.bindings[stmt.target.name] = val
             return val
 
         if isinstance(stmt.target, AttrAccess):
@@ -1291,6 +1435,7 @@ class UypoEvaluator:
                 obj.fields[attr] = val
                 return val
             if isinstance(obj, UypoSketch):
+                self._check_effect_writable(obj.created_frame_depth, f"Sketch '{obj.name}.{attr}'")
                 obj.fields[attr] = val
                 return val
             raise _StallSignal(
@@ -1309,7 +1454,7 @@ class UypoEvaluator:
     # ------------------------------------------------------------------
 
     def _eval_block(self, block: Block, env: Env, *, new_scope: bool = True) -> Any:
-        blk_env = Env(parent=env, label="block") if new_scope else env
+        blk_env = Env(parent=env, label="block", frame_depth=self._current_frame_id()) if new_scope else env
         last: Any = None
         for stmt in block.statements:
             last = self._eval_stmt(stmt, blk_env)
@@ -1392,7 +1537,11 @@ class UypoEvaluator:
 
         if isinstance(node, SketchLit):
             fields = {k: self._eval_expr(v, env) for k, v in node.fields}
-            return UypoSketch(name="Anonymous_Sketch", fields=fields)
+            return UypoSketch(
+                name="Anonymous_Sketch",
+                fields=fields,
+                created_frame_depth=self._current_frame_id(),
+            )
 
         # --- Control Flow ---
         if isinstance(node, IfExpr):
@@ -1440,7 +1589,7 @@ class UypoEvaluator:
                     raise _StallSignal(res)
                 return res
             except _StallSignal as sig:
-                catch_env = Env(parent=env, label="on_stall")
+                catch_env = Env(parent=env, label="on_stall", frame_depth=self._current_frame_id())
                 catch_env.declare("It", sig.stall)
                 if node.catch_var:
                     catch_env.declare(node.catch_var, sig.stall)
@@ -1505,12 +1654,39 @@ class UypoEvaluator:
         return False
 
     def _eval_transaction(self, node: TransactionExpr, env: Env) -> Any:
-        env_snapshot = dict(env.snapshot_chain())
+        env_snapshot: dict[Env, dict[str, Any]] = {}
+        sketch_snapshot: dict[int, tuple[UypoSketch, dict[str, Any]]] = {}
+        seen_handles: set[int] = set()
+
+        def _capture_env(start: Env | None) -> None:
+            cur = start
+            while cur is not None and cur not in env_snapshot:
+                saved = dict(cur.bindings)
+                env_snapshot[cur] = saved
+                for bound_val in saved.values():
+                    _scan_tx_handles(bound_val, env_snapshot, sketch_snapshot, seen_handles)
+                cur = cur.parent
+
+        _capture_env(env)
+        _capture_env(self.workspace.root_env)
+        for mod in self.workspace.modules.values():
+            _capture_env(mod.env)
+
         inst_snapshot = {
-            inst_id: {k: _snapshot_encode(v, env_snapshot) for k, v in inst.fields.items()}
+            inst_id: {k: _snapshot_encode(v, env_snapshot, sketch_snapshot) for k, v in inst.fields.items()}
             for inst_id, inst in self.workspace.instances.items()
         }
+        for inst in self.workspace.instances.values():
+            _scan_tx_handles(inst, env_snapshot, sketch_snapshot, seen_handles)
+
         existing_instances = self.workspace.instances.copy()
+        existing_modules = self.workspace.modules.copy()
+        module_internals = {
+            name: (mod.structures.copy(), mod.functions.copy(), list(mod.relations))
+            for name, mod in self.workspace.modules.items()
+        }
+        existing_structures = self.workspace.structures.copy()
+        existing_relations = self.workspace.relations.copy()
         snapshots = self.workspace.snapshots.copy()
         proposal_count = len(self.workspace.proposals)
         open_count = len(self.workspace.productive_stalls)
@@ -1519,6 +1695,17 @@ class UypoEvaluator:
         self._in_transaction = True
 
         def _rollback() -> None:
+            self.workspace.modules.clear()
+            self.workspace.modules.update(existing_modules)
+            for name, (structs, funcs, rels) in module_internals.items():
+                mod = self.workspace.modules[name]
+                mod.structures = structs
+                mod.functions = funcs
+                mod.relations = rels
+            self.workspace.structures.clear()
+            self.workspace.structures.update(existing_structures)
+            self.workspace.relations.clear()
+            self.workspace.relations.update(existing_relations)
             self.workspace.snapshots = snapshots
             del self.workspace.proposals[proposal_count:]
             del self.workspace.productive_stalls[open_count:]
@@ -1526,6 +1713,8 @@ class UypoEvaluator:
             self.workspace.instances.update(existing_instances)
             for inst_id, fields in inst_snapshot.items():
                 self.workspace.instances[inst_id].fields = fields
+            for sk, saved_fields in sketch_snapshot.values():
+                sk.fields = saved_fields
             for scope, saved_bindings in env_snapshot.items():
                 scope.bindings = saved_bindings
 
@@ -1751,7 +1940,17 @@ class UypoEvaluator:
         if isinstance(target, UypoSketch):
             if attr in ("Has", "Fields", "Inspect", "Crystallize"):
                 return BoundMethod(target, attr)
-            return target.fields.get(attr, None)
+            if attr in target.fields:
+                return target.fields[attr]
+            if isinstance(site, (CallExpr, TrailingBlockExpr)):
+                raise _StallSignal(
+                    UypoStall(
+                        "Unmodeled_Sketch_Operation",
+                        target.name,
+                        f"Sketch '{target.name}' has no operation '{attr}'; add a field or crystallize '{target.name}' into a Structure with a Relation.",
+                    )
+                )
+            return None
 
         if isinstance(target, UypoApprox):
             if attr in ("Low", "High", "Center", "Spread"):
@@ -1813,7 +2012,7 @@ class UypoEvaluator:
                 return BoundMethod(target, attr)
 
         if isinstance(target, WorkspaceState):
-            if attr in ("Stalls", "Productive_Stalls", "Bindings", "Instances"):
+            if attr in ("Stalls", "Productive_Stalls", "Bindings", "Instances", "Inspect"):
                 return BoundMethod(target, attr)
 
         if isinstance(target, UypoLogic) and attr == "Run":
@@ -1835,6 +2034,8 @@ class UypoEvaluator:
                 raise _StallSignal(UypoStall("Index_Out_Of_Bounds", "Index", f"Index {i} out of range (len={len(target)})."))
             return target[i]
         if isinstance(target, str):
+            if not _is_number(idx) or not math.isfinite(idx) or int(idx) != idx:
+                raise _StallSignal(UypoStall("Type_Error", "Index", "String index must be an integer Number."))
             i = int(idx)
             if i < 0 or i >= len(target):
                 raise _StallSignal(UypoStall("Index_Out_Of_Bounds", "Index", f"String index {i} out of range."))
@@ -1872,7 +2073,7 @@ class UypoEvaluator:
             recv = self._eval_expr(recv_node, env)
 
             if method_name == "With":
-                child = Env(parent=env, label="with")
+                child = Env(parent=env, label="with", frame_depth=self._current_frame_id())
                 child.declare("It", recv)
                 if binder_name:
                     child.declare(binder_name, recv)
@@ -1883,7 +2084,7 @@ class UypoEvaluator:
                     raise _StallSignal(UypoStall("Type_Error", "Times", "'.Times' requires a Number receiver."))
                 last: Any = None
                 for idx in range(max(0, int(recv))):
-                    child = Env(parent=env, label="times")
+                    child = Env(parent=env, label="times", frame_depth=self._current_frame_id())
                     child.declare("Index", idx)
                     if binder_name:
                         child.declare(binder_name, idx)
@@ -1901,7 +2102,7 @@ class UypoEvaluator:
             if method_name == "Each":
                 last = None
                 for idx, elem in enumerate(recv):
-                    child = Env(parent=env, label="each")
+                    child = Env(parent=env, label="each", frame_depth=self._current_frame_id())
                     child.declare("Item", elem)
                     child.declare("Index", idx)
                     if binder_name:
@@ -1917,7 +2118,7 @@ class UypoEvaluator:
             if method_name == "Map":
                 out: list[Any] = []
                 for idx, elem in enumerate(recv):
-                    child = Env(parent=env, label="map")
+                    child = Env(parent=env, label="map", frame_depth=self._current_frame_id())
                     child.declare("Item", elem)
                     child.declare("Index", idx)
                     if binder_name:
@@ -1928,7 +2129,7 @@ class UypoEvaluator:
             if method_name == "Filter":
                 out = []
                 for idx, elem in enumerate(recv):
-                    child = Env(parent=env, label="filter")
+                    child = Env(parent=env, label="filter", frame_depth=self._current_frame_id())
                     child.declare("Item", elem)
                     child.declare("Index", idx)
                     if binder_name:
@@ -1941,7 +2142,7 @@ class UypoEvaluator:
 
             if method_name == "Find":
                 for idx, elem in enumerate(recv):
-                    child = Env(parent=env, label="find")
+                    child = Env(parent=env, label="find", frame_depth=self._current_frame_id())
                     child.declare("Item", elem)
                     child.declare("Index", idx)
                     if binder_name:
@@ -1954,7 +2155,7 @@ class UypoEvaluator:
 
             if method_name in ("Any", "All"):
                 for idx, elem in enumerate(recv):
-                    child = Env(parent=env, label=method_name.lower())
+                    child = Env(parent=env, label=method_name.lower(), frame_depth=self._current_frame_id())
                     child.declare("Item", elem)
                     child.declare("Index", idx)
                     if binder_name:
@@ -2066,8 +2267,9 @@ class UypoEvaluator:
         for cap in external_caps:
             self._check_external_allowed(cap, source)
         self._frame_depth += 1
+        self._frame_seq += 1
         eff_mode = "Write" if "Write" in effects else ("Read" if "Read" in effects else "Pure")
-        self._effect_stack.append((eff_mode, self._frame_depth))
+        self._effect_stack.append((eff_mode, self._frame_seq))
 
     def _pop_effect_frame(self) -> None:
         self._effect_stack.pop()
@@ -2075,7 +2277,7 @@ class UypoEvaluator:
 
     def _call_function_def(self, fdef: FunctionDef, pos: list[Any], named: dict[str, Any]) -> Any:
         self._push_effect_frame(fdef.effects, fdef.external_caps, fdef.qualified_name)
-        call_env = Env(parent=fdef.env, label=f"fn:{fdef.qualified_name}")
+        call_env = Env(parent=fdef.env, label=f"fn:{fdef.qualified_name}", frame_depth=self._current_frame_id())
         prev_mod = self._current_module_name
         self._current_module_name = fdef.module_name
         previous_resolver = self.resolver
@@ -2099,7 +2301,7 @@ class UypoEvaluator:
     ) -> Any:
         qual = f"{rdef.target_type}.{rdef.name}"
         self._push_effect_frame(rdef.effects, rdef.external_caps, qual)
-        call_env = Env(parent=rdef.env, label=f"rel:{qual}")
+        call_env = Env(parent=rdef.env, label=f"rel:{qual}", frame_depth=self._current_frame_id())
         call_env.declare("Self", receiver)
         prev_mod = self._current_module_name
         self._current_module_name = rdef.module_name
@@ -2205,7 +2407,7 @@ class UypoEvaluator:
             instance_id=f"inst-{_new_id()}",
             struct_def=sdef,
             fields=values,
-            created_frame_depth=self._frame_depth,
+            created_frame_depth=self._current_frame_id(),
         )
         self.workspace.instances[inst.instance_id] = inst
         return inst
@@ -2254,7 +2456,7 @@ class UypoEvaluator:
         if isinstance(recv, (UypoStall, UypoProductiveStall)) and name == "Inspect":
             return UypoRecord(recv.to_plain())
         if isinstance(recv, UypoLogic) and name == "Run":
-            run_env = Env(parent=recv.env, label="logic_run")
+            run_env = Env(parent=recv.env, label="logic_run", frame_depth=self._current_frame_id())
             if "It" in named:
                 run_env.declare("It", named["It"])
             elif pos:
@@ -2279,7 +2481,7 @@ class UypoEvaluator:
             if name == "Ceil":
                 return math.ceil(recv)
             if name == "Round":
-                digits = int(pos[0]) if pos else 0
+                digits = self._require_int(pos[0], "Number.Round") if pos else 0
                 return round(recv, digits) if digits else round(recv)
 
         raise _StallSignal(
@@ -2335,6 +2537,7 @@ class UypoEvaluator:
             if len(pos) != 1 or not isinstance(pos[0], UypoSnapshot):
                 raise _StallSignal(UypoStall("Type_Error", "Restore", ".Restore() requires a Snapshot."))
             snap = pos[0]
+            self._check_instance_writable(inst, "Restore")
             if snap.structure_name != inst.struct_def.qualified_name:
                 raise _StallSignal(
                     UypoStall(
@@ -2388,8 +2591,8 @@ class UypoEvaluator:
                 raise _StallSignal(UypoStall("Invalid_Arguments", "Text.Replace", "Requires (Old, New)."))
             return s.replace(str(pos[0]), str(pos[1]))
         if name == "Slice":
-            start = int(pos[0]) if len(pos) > 0 else 0
-            end = int(pos[1]) if len(pos) > 1 and pos[1] is not None else None
+            start = self._require_int(pos[0], "Text.Slice") if len(pos) > 0 and pos[0] is not None else 0
+            end = self._require_int(pos[1], "Text.Slice") if len(pos) > 1 and pos[1] is not None else None
             return s[start:end]
         raise _StallSignal(UypoStall("Unknown_Method", "Text", f"Text has no method '{name}'."))
 
@@ -2430,11 +2633,13 @@ class UypoEvaluator:
                 raise _StallSignal(UypoStall("Index_Out_Of_Bounds", "List.At", str(pos[0])))
             return lst[pos[0]]
         if name == "Get":
-            i = int(pos[0])
+            if not pos:
+                raise _StallSignal(UypoStall("Invalid_Arguments", "List.Get", "Get requires an index."))
+            i = self._require_int(pos[0], "List.Get")
             return lst[i] if 0 <= i < len(lst) else (pos[1] if len(pos) > 1 else None)
         if name == "Slice":
-            start = int(pos[0]) if len(pos) > 0 else 0
-            end = int(pos[1]) if len(pos) > 1 and pos[1] is not None else None
+            start = self._require_int(pos[0], "List.Slice") if len(pos) > 0 and pos[0] is not None else 0
+            end = self._require_int(pos[1], "List.Slice") if len(pos) > 1 and pos[1] is not None else None
             return list(lst[start:end])
         if name == "Remove":
             return [x for x in lst if not uypo_equals(x, pos[0])] if pos else list(lst)
@@ -2478,7 +2683,7 @@ class UypoEvaluator:
         raise _StallSignal(UypoStall("Unknown_Method", "List", f"List has no method '{name}'."))
 
     def _eval_lambda_step(self, var_name: str, item: Any, idx: int, body_ast: ASTNode, parent_env: Env) -> Any:
-        child = Env(parent=parent_env, label="lambda")
+        child = Env(parent=parent_env, label="lambda", frame_depth=self._current_frame_id())
         child.declare(var_name, item)
         child.declare("Item", item)
         child.declare("Index", idx)
@@ -2659,6 +2864,14 @@ class UypoEvaluator:
             return UypoRecord({k: self._value_type_name(v) for k, v in ws.root_env.bindings.items()})
         if name == "Instances":
             return list(ws.instances.values())
+        if name == "Inspect":
+            return UypoRecord({
+                "Bindings": UypoRecord(dict(ws.root_env.bindings)),
+                "Modules": [f"{m.name}@{m.version}" for m in ws.modules.values()],
+                "Instance_Count": len(ws.instances),
+                "Snapshot_Count": len(ws.snapshots),
+                "Productive_Stall_Count": len(ws.productive_stalls),
+            })
         raise _StallSignal(UypoStall("Unknown_Method", "Workspace", f"Workspace has no method '{name}'."))
 
     # ------------------------------------------------------------------

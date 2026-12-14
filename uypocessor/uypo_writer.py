@@ -166,6 +166,47 @@ def _format_when_atom(atom: WhenPatternAtom) -> str:
     return str(atom.value)
 
 
+def _expr_precedence(node: ASTNode) -> int:
+    """Grammar precedence level (higher binds tighter) matching uypo_grammar.lark."""
+    if isinstance(node, (IfExpr, WhenExpr, WhileExpr, TryExpr, TransactionExpr)):
+        return 10
+    if isinstance(node, BinaryOp):
+        if node.op == "or":
+            return 20
+        if node.op == "and":
+            return 30
+        if node.op in ("==", "!=", "<", "<=", ">", ">="):
+            return 50
+        if node.op in ("+", "-"):
+            return 70
+        if node.op in ("*", "/", "%"):
+            return 80
+        return 20
+    if isinstance(node, UnaryOp):
+        return 40 if node.op == "not" else 90
+    if isinstance(node, (RangeExpr, SpreadExpr)):
+        return 60
+    if isinstance(node, (ApproxExpr, RefExpr)):
+        return 90
+    if isinstance(node, (AttrAccess, CallExpr, IndexAccess, TrailingBlockExpr)):
+        return 100
+    return 110
+
+
+def _format_child(node: ASTNode, level: int, min_prec: int) -> str:
+    rendered = format_node(node, level)
+    if _expr_precedence(node) < min_prec:
+        return f"({rendered})"
+    return rendered
+
+
+def _format_cond(node: ASTNode, level: int) -> str:
+    rendered = format_node(node, level)
+    if isinstance(node, (IfExpr, WhenExpr, WhileExpr, TryExpr, TransactionExpr, TrailingBlockExpr, Block)):
+        return f"({rendered})"
+    return rendered
+
+
 def _format_block(blk: Block, level: int) -> str:
     if not blk.statements:
         return "{}"
@@ -268,7 +309,7 @@ def format_node(node: ASTNode, level: int = 0) -> str:
         return f"{format_node(node.target, level)} = {format_node(node.value, level)}"
 
     if isinstance(node, MustStmt):
-        out = f"Must {format_node(node.condition, level)}"
+        out = f"Must {_format_cond(node.condition, level)}"
         if node.else_expr is not None:
             out += f" Else {format_node(node.else_expr, level)}"
         return out
@@ -293,13 +334,13 @@ def format_node(node: ASTNode, level: int = 0) -> str:
         parts: list[str] = []
         for idx, (cond, blk) in enumerate(node.branches):
             prefix = "If" if idx == 0 else "Else If"
-            parts.append(f"{prefix} {format_node(cond, level)} {_format_block(blk, level)}")
+            parts.append(f"{prefix} {_format_cond(cond, level)} {_format_block(blk, level)}")
         if node.else_block is not None:
             parts.append(f"Else {_format_block(node.else_block, level)}")
         return " ".join(parts)
 
     if isinstance(node, WhenExpr):
-        lines = [f"When {format_node(node.subject, level)} {{"]
+        lines = [f"When {_format_cond(node.subject, level)} {{"]
         for arm in node.arms:
             if arm.is_else:
                 lhs = "Else"
@@ -310,7 +351,7 @@ def format_node(node: ASTNode, level: int = 0) -> str:
         return "\n".join(lines)
 
     if isinstance(node, WhileExpr):
-        return f"While {format_node(node.condition, level)} {_format_block(node.body, level)}"
+        return f"While {_format_cond(node.condition, level)} {_format_block(node.body, level)}"
 
     if isinstance(node, TryExpr):
         catch_part = f"({node.catch_var})" if node.catch_var else ""
@@ -324,26 +365,26 @@ def format_node(node: ASTNode, level: int = 0) -> str:
 
     if isinstance(node, UnaryOp):
         if node.op == "not":
-            return f"not {format_node(node.operand, level)}"
-        return f"{node.op}{format_node(node.operand, level)}"
+            return f"not {_format_child(node.operand, level, 40)}"
+        operand = _format_child(node.operand, level, 90)
+        if isinstance(node.operand, UnaryOp) and node.operand.op == "-":
+            operand = f"({operand})"
+        return f"{node.op}{operand}"
 
     if isinstance(node, BinaryOp):
-        left = format_node(node.left, level)
-        right = format_node(node.right, level)
-        if isinstance(node.left, BinaryOp):
-            left = f"({left})"
-        if isinstance(node.right, BinaryOp):
-            right = f"({right})"
+        prec = _expr_precedence(node)
+        left = _format_child(node.left, level, prec)
+        right = _format_child(node.right, level, prec + 1)
         return f"{left} {node.op} {right}"
 
     if isinstance(node, ApproxExpr):
-        return f"~{format_node(node.value, level)}"
+        return f"~{_format_child(node.value, level, 90)}"
 
     if isinstance(node, RangeExpr):
-        return f"{format_node(node.low, level)}..{format_node(node.high, level)}"
+        return f"{_format_child(node.low, level, 70)}..{_format_child(node.high, level, 70)}"
 
     if isinstance(node, SpreadExpr):
-        return f"{format_node(node.center, level)} +- {format_node(node.spread, level)}"
+        return f"{_format_child(node.center, level, 70)} +- {_format_child(node.spread, level, 70)}"
 
     if isinstance(node, SketchLit):
         if not node.fields:
@@ -365,10 +406,10 @@ def format_node(node: ASTNode, level: int = 0) -> str:
         return target
 
     if isinstance(node, AttrAccess):
-        return f"{format_node(node.target, level)}.{node.attr}"
+        return f"{_format_child(node.target, level, 100)}.{node.attr}"
 
     if isinstance(node, CallExpr):
-        callee = format_node(node.callee, level)
+        callee = _format_child(node.callee, level, 100)
         if not node.args:
             return f"{callee}()"
         inline_args = ", ".join(_format_call_arg(a, level) for a in node.args)
@@ -383,10 +424,10 @@ def format_node(node: ASTNode, level: int = 0) -> str:
         return "\n".join(lines)
 
     if isinstance(node, IndexAccess):
-        return f"{format_node(node.target, level)}[{format_node(node.index, level)}]"
+        return f"{_format_child(node.target, level, 100)}[{format_node(node.index, level)}]"
 
     if isinstance(node, TrailingBlockExpr):
-        return f"{format_node(node.target, level)} {_format_block(node.body, level)}"
+        return f"{_format_child(node.target, level, 100)} {_format_block(node.body, level)}"
 
     if isinstance(node, NumberLit):
         return str(node.value)

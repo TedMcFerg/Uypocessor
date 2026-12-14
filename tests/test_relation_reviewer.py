@@ -129,57 +129,57 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(p.review_relation(c, fresh, decision="Accept").next_step, "Request_Installation")
 
     def test_session_scope_and_new_submission(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Path(tmp) / "project.db"
-            p = self.open(db=db)
-            c, t = self.prepare(p)
-            other = self.open(db=db)
-            same, new_trial = self.prepare(other)
-            self.assertEqual(c, same)
-            with self.assertRaises(ReviewError):
-                other.review_relation(c, t, decision="Accept")
-            with self.assertRaises(ReviewError):
-                p.review_relation(c, new_trial, decision="Reject")
-            p.execute(CALL)
-            with self.assertRaises(ReviewError):
-                p.review_relation(c, t, decision="Accept")
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        db = Path(tmp) / "project.db"
+        p = self.open(db=db)
+        c, t = self.prepare(p)
+        other = self.open(db=db)
+        same, new_trial = self.prepare(other)
+        self.assertEqual(c, same)
+        with self.assertRaises(ReviewError):
+            other.review_relation(c, t, decision="Accept")
+        with self.assertRaises(ReviewError):
+            p.review_relation(c, new_trial, decision="Reject")
+        p.execute(CALL)
+        with self.assertRaises(ReviewError):
+            p.review_relation(c, t, decision="Accept")
 
     def test_review_rechecks_current_context_and_pinned_dictionary(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            project = Path(tmp) / "project"
-            shutil.copytree(PROJECT, project)
-            p = self.open(project)
-            c, t = self.prepare(p)
-            grants = p.workspace.host.granted_capabilities
-            grants.add("Clock")
-            self.assertEqual(p.review_relation(c, t, decision="Accept").next_step, "Stale")
-            grants.remove("Clock")
-            fields = p.workspace.root_env.bindings["Tank"].fields
-            fields["Liters"] = 7
-            self.assertEqual(p.review_relation(c, t, decision="Accept").next_step, "Stale")
-            fields["Liters"] = 40
-            with (project / "dictionaries/irrigation.uypo").open("a", encoding="utf-8") as f:
-                f.write("\n// different source\n")
-            result = p.review_relation(c, t, decision="Accept")
-            self.assertEqual(result.to_dict(), {"next_step": "Stale", "review": None})
-            self.assertEqual(p.review_relation(c, t, decision="Reject").next_step, "Rejected")
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        project = Path(tmp) / "project"
+        shutil.copytree(PROJECT, project)
+        p = self.open(project)
+        c, t = self.prepare(p)
+        grants = p.workspace.host.granted_capabilities
+        grants.add("Clock")
+        self.assertEqual(p.review_relation(c, t, decision="Accept").next_step, "Stale")
+        grants.remove("Clock")
+        fields = p.workspace.root_env.bindings["Tank"].fields
+        fields["Liters"] = 7
+        self.assertEqual(p.review_relation(c, t, decision="Accept").next_step, "Stale")
+        fields["Liters"] = 40
+        with (project / "dictionaries/irrigation.uypo").open("a", encoding="utf-8") as f:
+            f.write("\n// different source\n")
+        result = p.review_relation(c, t, decision="Accept")
+        self.assertEqual(result.to_dict(), {"next_step": "Stale", "review": None})
+        self.assertEqual(p.review_relation(c, t, decision="Reject").next_step, "Rejected")
 
     def test_second_writer_and_lock_during_authorization(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Path(tmp) / "project.db"
-            other = self.open(db=db)
-            other.db.execute("PRAGMA busy_timeout=0")
-            def identity(*_):
-                with self.assertRaises(sqlite3.OperationalError):
-                    other.db.execute("BEGIN IMMEDIATE")
-                return "local"
-            p = self.open(db=db, reviewer_identity=identity)
-            c, t = self.prepare(p)
-            self.assertTrue(other.execute("Tank.Liters = 7").ok)
-            result = p.review_relation(c, t, decision="Accept")
-            self.assertEqual(result.to_dict(), {"next_step": "Stale", "review": None})
-            self.assertFalse(p.db.in_transaction)
-            self.assertTrue(other.execute("Tank.Liters = 8").ok)
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        db = Path(tmp) / "project.db"
+        other = self.open(db=db)
+        other.db.execute("PRAGMA busy_timeout=0")
+        def identity(*_):
+            with self.assertRaises(sqlite3.OperationalError):
+                other.db.execute("BEGIN IMMEDIATE")
+            return "local"
+        p = self.open(db=db, reviewer_identity=identity)
+        c, t = self.prepare(p)
+        self.assertTrue(other.execute("Tank.Liters = 7").ok)
+        result = p.review_relation(c, t, decision="Accept")
+        self.assertEqual(result.to_dict(), {"next_step": "Stale", "review": None})
+        self.assertFalse(p.db.in_transaction)
+        self.assertTrue(other.execute("Tank.Liters = 8").ok)
 
     def test_verify_for_installation_binds_identity_and_evidence_under_lock(self):
         provider = Mock(return_value="alice")

@@ -98,6 +98,25 @@ The [original v6 console](Uypo-cessor/readme.md) remains available with its own 
 
 The [standalone language core](uypocessor/) and [shared dictionary library](dictionaries/README.md) were adapted from [Uyportal fbfb8fa](https://github.com/TedMcFerg/Uyportal/tree/fbfb8faee52950d6b9f5b35bb81b89519f144dfd/uyportal). Uypocessor has no runtime dependency on that repository, its server, or its world data.
 
+## Kernel home folder, arbitrary `.uypo` loading & external RPG mode
+
+Uypocessor now ships with its own self-contained processor home layout (`kernel/`, `dictionaries/`, `workspace/`):
+
+- `kernel/kernel_manifest.json` declares the kernel runtime module (`kernel/runtime_kernel.uypo`), built-in dictionary paths, workspace folder, guardrails, and prompt templates (`kernel/prompts/`).
+- Load any `.uypo` file, `World_Manifest.json`, or world folder directly from the Uypocessor CLI:
+
+```sh
+python -m uypocessor --home . --load /path/to/program.uypo --db workspace/session.db
+python -m uypocessor --home . --load /path/to/World_Manifest.json --provider gemini --model gemini-2.5-flash --db workspace/haven.db
+```
+
+- Defaults to local Ollama (`ornith-1.5:9b`). Supported LLM providers (`--provider` or `provider:model` syntax): `ollama`, `openai` (and OpenAI-compatible endpoints via `--api-base` / `UYPOCESSOR_API_BASE`), `gemini`, `anthropic`, and `none` / `--no-ollama` (offline deterministic fallback).
+- Plug directly into Animals' `play.py --external` over JSON stdin/stdout envelopes:
+
+```sh
+python play.py World_Manifest.json --external "python -m uypocessor.external_cli --dir /path/to/Uypocessor" --save haven.db
+```
+
 ## Verification
 
 ```sh

@@ -170,38 +170,38 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(stock.request.receiver_type, "Systems.Stock")
 
     def test_stale_context_and_other_writers(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Path(tmp) / "project.db"
-            p, other = self.open(db=db), self.open(db=db)
-            failure = p.execute(CALL)
-            def write_during_generation(*_):
-                self.assertTrue(other.execute("Tank.Liters = 4").ok)
-                return SOURCE
-            with patch("uypocessor.relation_generator._ollama", side_effect=write_during_generation):
-                with self.assertRaisesRegex(GenerationError, "Stale"):
-                    p.generate_relation(failure, model="local", **CONTRACT)
-            with patch(PROVIDER) as connect, self.assertRaises(GenerationError):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        db = Path(tmp) / "project.db"
+        p, other = self.open(db=db), self.open(db=db)
+        failure = p.execute(CALL)
+        def write_during_generation(*_):
+            self.assertTrue(other.execute("Tank.Liters = 4").ok)
+            return SOURCE
+        with patch("uypocessor.relation_generator._ollama", side_effect=write_during_generation):
+            with self.assertRaisesRegex(GenerationError, "Stale"):
                 p.generate_relation(failure, model="local", **CONTRACT)
-            connect.assert_not_called()
-            next_failure = p.execute(CALL)
-            def change_grant(*_):
-                p.workspace.host.granted_capabilities.add("Clock")
-                return SOURCE
-            with patch("uypocessor.relation_generator._ollama", side_effect=change_grant):
-                with self.assertRaisesRegex(GenerationError, "context changed"):
-                    p.generate_relation(next_failure, model="local", **CONTRACT)
+        with patch(PROVIDER) as connect, self.assertRaises(GenerationError):
+            p.generate_relation(failure, model="local", **CONTRACT)
+        connect.assert_not_called()
+        next_failure = p.execute(CALL)
+        def change_grant(*_):
+            p.workspace.host.granted_capabilities.add("Clock")
+            return SOURCE
+        with patch("uypocessor.relation_generator._ollama", side_effect=change_grant):
+            with self.assertRaisesRegex(GenerationError, "context changed"):
+                p.generate_relation(next_failure, model="local", **CONTRACT)
 
     def test_changed_dictionary_blocks_provider_before_request(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            project = Path(tmp) / "greenhouse"
-            shutil.copytree(GREENHOUSE, project)
-            p = self.open(project)
-            failure = p.execute(CALL)
-            with (project / "dictionaries/irrigation.uypo").open("a", encoding="utf-8") as f:
-                f.write("\n// another version on disk\n")
-            with patch(PROVIDER) as connect, self.assertRaisesRegex(GenerationError, "changed on disk"):
-                p.generate_relation(failure, model="local", **CONTRACT)
-            connect.assert_not_called()
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        project = Path(tmp) / "greenhouse"
+        shutil.copytree(GREENHOUSE, project)
+        p = self.open(project)
+        failure = p.execute(CALL)
+        with (project / "dictionaries/irrigation.uypo").open("a", encoding="utf-8") as f:
+            f.write("\n// another version on disk\n")
+        with patch(PROVIDER) as connect, self.assertRaisesRegex(GenerationError, "changed on disk"):
+            p.generate_relation(failure, model="local", **CONTRACT)
+        connect.assert_not_called()
 
     def test_candidate_survives_a_separate_trusted_preview_only(self):
         p = self.open()

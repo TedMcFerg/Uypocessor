@@ -188,19 +188,19 @@ class ValidationTests(unittest.TestCase):
             preview.assert_not_called()
 
     def test_second_writer_invalidates_trial_before_evidence_is_returned(self):
-        with tempfile.TemporaryDirectory() as folder:
-            db = Path(folder) / "test.db"
-            p, other = self.open(db=db), self.open(db=db)
-            c = self.draft(p)
-            original = p._preview_loader
-            def advance():
-                loader = original()
-                if preview.call_count == 4:
-                    self.assertTrue(other.execute("Tank.Liters = 11").ok)
-                return loader
-            with patch.object(p, "_preview_loader", side_effect=advance) as preview:
-                with self.assertRaisesRegex(ValidationError, "Stale"):
-                    p.validate_relation(c, **CASES)
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        db = Path(folder) / "test.db"
+        p, other = self.open(db=db), self.open(db=db)
+        c = self.draft(p)
+        original = p._preview_loader
+        def advance():
+            loader = original()
+            if preview.call_count == 4:
+                self.assertTrue(other.execute("Tank.Liters = 11").ok)
+            return loader
+        with patch.object(p, "_preview_loader", side_effect=advance) as preview:
+            with self.assertRaisesRegex(ValidationError, "Stale"):
+                p.validate_relation(c, **CASES)
 
     def test_ollama_candidate_validates_without_a_second_request(self):
         p = self.open()

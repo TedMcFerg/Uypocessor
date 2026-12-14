@@ -279,6 +279,30 @@ class Processor:
     def run(self, path, *, preview=False):
         return self.execute((self.project / path).read_text(encoding="utf-8-sig"), preview=preview)
 
+    def undo(self):
+        """Roll back the most recent non-boot submission and replay the journal."""
+        self._last_relation_miss = None
+        self._review_receipt = None
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute(
+                "SELECT seq, source, boot FROM uypo_programs ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            if row is None or row["boot"]:
+                return Result(
+                    False,
+                    stall=UypoStall("Nothing_To_Undo", "Processor", "No user submission to roll back.").to_plain(),
+                    revision=self.revision,
+                )
+            self.db.execute("DELETE FROM uypo_programs WHERE seq = ?", (row["seq"],))
+        self._reset()
+        self._sync()
+        return Result(
+            True,
+            value={"undone_revision": row["seq"], "source": row["source"], "revision": self.revision},
+            revision=self.revision,
+        )
+
     def catalog(self):
         return [{"name": d.name, "version": d.version, "exports": list(d.exports),
                  "depends": [dep.module_name for dep in d.dependencies]}

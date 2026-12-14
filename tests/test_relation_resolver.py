@@ -173,12 +173,12 @@ class ResolverTests(unittest.TestCase):
         self.assertEqual(r.action, "Request_Relation_Draft")
         self.assertEqual(p.execute("Bin.Level").value, 12)
 
-    def test_cli_default_and_explicit_opt_in(self):
-        for options, action in [([], "Propagate_Stall"),
-                                (["--language", "7.0", "--mode", "Open"], "Request_Relation_Draft")]:
+    def test_cli_default_and_explicit_opt_out(self):
+        for options, action in [([], "Request_Relation_Draft"),
+                                (["--language", "6.1", "--mode", "Strict"], "Propagate_Stall")]:
             with redirect_stdout(io.StringIO()) as output:
                 status = main(["--project", str(GREENHOUSE), "--db", ":memory:", "--json",
-                               "--eval", "Tank.Can_Water(6, 3)", *options])
+                               "--no-ollama", "--eval", "Tank.Can_Water(6, 3)", *options])
             data = json.loads(output.getvalue())
             self.assertEqual(status, 1)
             self.assertEqual(data["resolution"]["action"], action)

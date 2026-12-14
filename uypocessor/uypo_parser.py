@@ -1043,22 +1043,18 @@ class UypoTransformer(Transformer):
     def pat_string(self, meta: Any, items: list[Token]) -> WhenPatternAtom:
         return WhenPatternAtom("string", _unescape_string(str(items[0])), span=_meta_span(meta))
 
-    @v_args(meta=True)
-    def pat_number(self, meta: Any, items: list[Token]) -> WhenPatternAtom:
-        # Use raw source slice to preserve optional leading `-` sign
-        raw = self.source[meta.start_pos : meta.end_pos].strip()
-        val = _parse_number(raw) if raw else _parse_number(str(items[0]))
-        return WhenPatternAtom("number", val, span=_meta_span(meta))
+    def signed_number(self, items: list[Token]) -> int | float:
+        if len(items) == 2:
+            return -_parse_number(str(items[1]))
+        return _parse_number(str(items[0]))
 
     @v_args(meta=True)
-    def pat_range(self, meta: Any, items: list[Token]) -> WhenPatternAtom:
-        raw = self.source[meta.start_pos : meta.end_pos].strip()
-        if ".." in raw:
-            lo_s, hi_s = raw.split("..", 1)
-            val = (_parse_number(lo_s.strip()), _parse_number(hi_s.strip()))
-        else:
-            val = (_parse_number(str(items[0])), _parse_number(str(items[1])))
-        return WhenPatternAtom("range", val, span=_meta_span(meta))
+    def pat_number(self, meta: Any, items: list[Any]) -> WhenPatternAtom:
+        return WhenPatternAtom("number", items[0], span=_meta_span(meta))
+
+    @v_args(meta=True)
+    def pat_range(self, meta: Any, items: list[Any]) -> WhenPatternAtom:
+        return WhenPatternAtom("range", (items[0], items[1]), span=_meta_span(meta))
 
     @v_args(meta=True)
     def pat_true(self, meta: Any, _items: list[Any]) -> WhenPatternAtom:
@@ -1563,7 +1559,7 @@ class UypoParser:
     def parse_file(self, path: str | Path, *, mode: str = "Strict") -> ParseResult:
         """Read and parse a native `.uypo` file (or extract blocks from legacy `.md`)."""
         file_path = Path(path)
-        raw = file_path.read_text(encoding="utf-8")
+        raw = file_path.read_text(encoding="utf-8-sig")
         if file_path.suffix.lower() == ".md":
             raw = extract_markdown_uypo_blocks(raw)
         return self.parse(raw, mode=mode, source_name=str(file_path))

@@ -75,6 +75,16 @@ class LoadReceipt:
     elapsed_ms: float = 0.0
 
 
+def _version_sort_key(version: str) -> tuple[tuple[int, int | str], ...]:
+    parts: list[tuple[int, int | str]] = []
+    for part in version.split("."):
+        if part.isdigit():
+            parts.append((1, int(part)))
+        else:
+            parts.append((0, part))
+    return tuple(parts)
+
+
 def _parse_dep_string(raw: str) -> DependencyRef:
     cleaned = raw.strip()
     if "@" in cleaned:
@@ -275,7 +285,7 @@ class UypoLoader:
 
         entries = [d for d in self.by_name.get(desc.name, []) if d.version != desc.version]
         entries.append(self.index[key])
-        self.by_name[desc.name] = sorted(entries, key=lambda d: d.version, reverse=True)
+        self.by_name[desc.name] = sorted(entries, key=lambda d: _version_sort_key(d.version), reverse=True)
         return self.index[key]
 
     def find_descriptor(self, name: str, version: str | None = None) -> ModuleDescriptor | UypoStall:
