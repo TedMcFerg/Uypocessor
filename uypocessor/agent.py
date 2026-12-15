@@ -109,7 +109,7 @@ class Agent:
         dicts = self.processor.list_dicts()
         dict_lines = [
             f"- {d['name']}@{d['version']} (exports: {', '.join(d['exports']) or 'none'})"
-            + (f" - {d['docstring']}" if d.get("docstring") else "")
+            + (f" — {d['docstring']}" if d.get("docstring") else "")
             for d in dicts
         ]
         commit_note = (

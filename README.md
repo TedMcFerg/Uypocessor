@@ -7,7 +7,7 @@ A minimal, deterministic, folder-first Uypocode processor (`v6.1` / `v7.0 Open`)
 - **Folder-first**: Mount one or more folders (`--folder PATH`, repeatable, or `UYPOCESSOR_FOLDERS`). Uypocessor discovers `.uypo` dictionaries and scripts automatically and runs `start.uypo` in the first folder if present.
 - **Deterministic core**: Strict lexical scoping, effect checks (`Pure`/`Read`/`Write`), atomic `Transaction` rollback, `Snapshot`/`Diff`/`Restore`, v6.1 imprecision (`~x`, `a..b`, `c +- s`, `Sketch`), SHA-256 module pinning, and an append-only SQLite replay journal.
 - **Open mode by default**: Missing instance relations stall cleanly and return a structured `missing_relation` diagnostic (`receiver_type`, `member`, `arity`, `arguments`, `call_source`, `span`) ready for an LLM or future synthesis step.
-- **LLM does the NL/planning work**: `Agent` connects any LLM provider (Ollama, OpenAI-compatible, Gemini, Anthropic - stdlib HTTP only) to the exact deterministic toolset (`list_dicts`, `describe_dict`, `schema`, `state`, `query`, `preview`, `execute`, `run`, `undo`).
+- **LLM does the NL/planning work**: `Agent` connects any LLM provider (Ollama, OpenAI-compatible, Gemini, Anthropic — stdlib HTTP only) to the exact deterministic toolset (`list_dicts`, `describe_dict`, `schema`, `state`, `query`, `preview`, `execute`, `run`, `undo`).
 - **One dependency**: `lark`. Everything else uses the Python 3.11+ standard library.
 
 ## Quick start

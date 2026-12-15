@@ -31,7 +31,7 @@ def _display_result(result: Result, *, as_json: bool = False) -> int:
     stall = result.stall or {}
     reason = stall.get("reason", "Stall")
     detail = stall.get("detail", "")
-    print(f"{reason} - {detail}" if detail and detail != reason else reason, file=sys.stderr)
+    print(f"{reason} — {detail}" if detail and detail != reason else reason, file=sys.stderr)
     if result.missing_relation:
         mr = result.missing_relation
         print(
@@ -255,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.as_json:
             print(json.dumps({"ok": False, "stall": {"reason": "Project_Error", "detail": str(exc)}}))
         else:
-            print(f"Project_Error - {exc}", file=sys.stderr)
+            print(f"Project_Error — {exc}", file=sys.stderr)
         return 1
 
     agent = Agent(proc, llm, max_turns=args.max_turns, auto_commit=not args.preview_only) if llm.available else None

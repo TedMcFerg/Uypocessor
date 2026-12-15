@@ -1,5 +1,5 @@
 // ============================================================================
-// Uypocode v6.1 / v7.0 - Native .uypo Grammar (Lark LALR(1) + Basic Lexer)
+// Uypocode v6.1 / v7.0 — Native .uypo Grammar (Lark LALR(1) + Basic Lexer)
 // ============================================================================
 
 start: _sep? stmt_list?
@@ -123,7 +123,7 @@ try_expr: _KW_TRY block _KW_ON_STALL ("(" IDENT ")")? block
 tx_expr: _KW_TRANSACTION block
 
 // ----------------------------------------------------------------------------
-// Expressions (Full - permits trailing `{ ... }` logic blocks)
+// Expressions (Full — permits trailing `{ ... }` logic blocks)
 // ----------------------------------------------------------------------------
 
 ?expr: if_expr
