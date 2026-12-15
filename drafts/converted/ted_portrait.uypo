@@ -1,0 +1,109 @@
+// @uypo-kind: dictionary
+// Reduced from Uypocode_Ted_Dictionary_v0_1.md
+Dictionary Ted_Portrait {
+    "Structured creative portrait model: scale-shifting lens, virtual shadow boundary, and circling ramble recurrence."
+    Version = "1.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [
+        Cognitive_Lens, Virtual_Shadow, Ramble_Pass, Ted_Profile,
+        Default_Ted_Profile
+    ]
+
+    Boundary {
+        Models = "Scale-shifting perspective lenses, virtual-shadow corpus boundaries, and spiral/circling idea recurrence in writing"
+        Does_Not_Grant = ["Personal_Identity_Continuity", "Biological_Personhood", "Sentience_Claim", "Unauthorized_Impersonation"]
+    }
+
+    Structure Cognitive_Lens : Read_Only {
+        Name: Text = "NVP_Scale_Shift"
+        Active_Scale: Text = "Human"
+        Scales: List<Text> = []
+        Core_Axioms: List<Text> = []
+    }
+
+    Structure Virtual_Shadow : Read_Only {
+        Corpus_Label: Text = "The_Rambles"
+        Entry_Count: Number = 0
+        Is_Person: Boolean = False
+        Distinction_Note: Text = "A corpus and behavioral model, never the biological person."
+    }
+
+    Structure Ramble_Pass : Read_Only {
+        Pass_Number: Number
+        Theme: Text
+        Angle: Text
+        Novel: Boolean
+    }
+
+    Structure Ted_Profile : Extensible {
+        Label: Text = "Ted_Portrait"
+        Lens: Cognitive_Lens
+        Shadow: Virtual_Shadow
+        Passes: List<Ramble_Pass> = []
+    }
+
+    Function Default_Ted_Profile(Corpus_Label: Text = "The_Rambles", Entry_Count: Number = 0) -> Ted_Profile : Pure {
+        Must Corpus_Label.Trim() != "" Else "Missing_Corpus_Label"
+        Must Type_Of(Entry_Count) == "Number" and Entry_Count >= 0 Else "Invalid_Entry_Count"
+        Lens := Cognitive_Lens.New(
+            Name = "NVP_Scale_Shift",
+            Active_Scale = "Human",
+            Scales = ["Quantum", "Biological", "Human", "Ecological", "Cosmic", "Information"],
+            Core_Axioms = [
+                "Information patterns are physically realized.",
+                "A virtual shadow is evidence of style, not personal identity continuity.",
+                "Circling back to an idea should arrive from a fresh angle."
+            ]
+        )
+        Shadow := Virtual_Shadow.New(
+            Corpus_Label = Corpus_Label.Trim(),
+            Entry_Count = Entry_Count,
+            Is_Person = False
+        )
+        Ted_Profile.New(Label = "Ted_Portrait", Lens = Lens, Shadow = Shadow, Passes = [])
+    }
+
+    Relation Ted_Profile.Shift_Scale(Target_Scale: Text) -> Cognitive_Lens : Write {
+        Clean := Target_Scale.Trim()
+        Must Self.Lens.Scales.Contains(Clean) Else "Unknown_Scale"
+        Self.Lens = Cognitive_Lens.New(
+            Name = Self.Lens.Name,
+            Active_Scale = Clean,
+            Scales = Self.Lens.Scales,
+            Core_Axioms = Self.Lens.Core_Axioms
+        )
+        Self.Lens
+    }
+
+    Relation Ted_Profile.Record_Ramble_Pass(Theme: Text, Angle: Text) -> Ramble_Pass : Write {
+        Clean_Theme := Theme.Trim()
+        Clean_Angle := Angle.Trim()
+        Must Clean_Theme != "" and Clean_Angle != "" Else "Incomplete_Ramble_Pass"
+        Repeated_Angle := Self.Passes.Any(P => P.Theme.Lower() == Clean_Theme.Lower() and P.Angle.Lower() == Clean_Angle.Lower())
+        Pass := Ramble_Pass.New(
+            Pass_Number = Self.Passes.Length() + 1,
+            Theme = Clean_Theme,
+            Angle = Clean_Angle,
+            Novel = not Repeated_Angle
+        )
+        Self.Passes = Self.Passes.Append(Pass)
+        Pass
+    }
+
+    Relation Ted_Profile.Recurrence_Report(Theme: Text) -> Record : Read {
+        Key := Theme.Trim().Lower()
+        Hits := Self.Passes.Filter(P => P.Theme.Lower() == Key)
+        Fresh := Hits.Filter(P => P.Novel).Length()
+        Flat_Repeats := Hits.Length() - Fresh
+        (
+            Theme = Theme.Trim(),
+            Total_Passes = Hits.Length(),
+            Fresh_Angles = Fresh,
+            Flat_Repeats = Flat_Repeats,
+            Spiraling_Healthy = Fresh > 0 and Flat_Repeats == 0
+        )
+    }
+}

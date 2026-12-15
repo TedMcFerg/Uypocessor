@@ -1,0 +1,169 @@
+// @uypo-kind: dictionary
+// Reduced & combined from AI_Mind_Dictionary_v0_1.md + Uypocode_LLM_Process_Dictionary_v0_1.MD + UypoOS_Dictionary_v0_1.md
+Dictionary AI_Runtime {
+    "AI self-model (context vs archived retrieval), LLM interpretation diagnostics, and UypoOS process/environment primitives."
+    Version = "1.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [
+        Context_Slot, Capability_Record, Interpretation_Record, OS_Process,
+        Env_Entry, AI_OS_Runtime, Default_Runtime
+    ]
+
+    Boundary {
+        Models = "Bounded token context windows, explicit capability declarations, grounded LLM interpretation logs, and logical OS process/env tables"
+        Does_Not_Grant = ["Shell_Exec", "Host_Filesystem_IO", "Network_IO", "Claimed_Phenomenal_Experience"]
+    }
+
+    Structure Context_Slot : Read_Only {
+        Slot_ID: Text
+        Content: Text
+        Tokens: Number
+        Origin: Text = "Observed"
+        Pinned: Boolean = False
+    }
+
+    Structure Capability_Record : Read_Only {
+        Name: Text
+        Available: Boolean
+        Scope: Text = "Read_Only"
+        Notes: Text = ""
+    }
+
+    Structure Interpretation_Record : Read_Only {
+        Request_ID: Text
+        Intent_Summary: Text
+        Confidence: Number
+        Assumptions: List<Text> = []
+        Grounded: Boolean = True
+    }
+
+    Structure OS_Process : Extensible {
+        PID: Number
+        Name: Text
+        State: Text = "Ready"
+        Priority: Number = 0
+    }
+
+    Structure Env_Entry : Read_Only {
+        Key: Text
+        Value: Text
+    }
+
+    Structure AI_OS_Runtime : Extensible {
+        Name: Text = "UypoOS_Runtime"
+        Max_Context_Tokens: Number = 4096
+        Active_Context: List<Context_Slot> = []
+        Archived_Context: List<Context_Slot> = []
+        Capabilities: List<Capability_Record> = []
+        Interpretations: List<Interpretation_Record> = []
+        Processes: List<OS_Process> = []
+        Env: List<Env_Entry> = []
+        Next_PID: Number = 1
+    }
+
+    Function Default_Runtime(Name: Text = "UypoOS_Runtime", Max_Context_Tokens: Number = 4096) -> AI_OS_Runtime : Pure {
+        Must Name.Trim() != "" Else "Missing_Runtime_Name"
+        Must Type_Of(Max_Context_Tokens) == "Number" and Max_Context_Tokens >= 64 Else "Invalid_Context_Budget"
+        AI_OS_Runtime.New(Name = Name.Trim(), Max_Context_Tokens = Max_Context_Tokens)
+    }
+
+    Function Used_Tokens(Slots: List<Context_Slot>) -> Number : Pure {
+        Sum := 0
+        Slots.Each(S) { Sum = Sum + S.Tokens }
+        Sum
+    }
+
+    Relation AI_OS_Runtime.Declare_Capability(Name: Text, Available: Boolean,
+        Scope: Text = "Read_Only", Notes: Text = "") -> Capability_Record : Write {
+        Clean := Name.Trim()
+        Must Clean != "" Else "Missing_Capability_Name"
+        Rec := Capability_Record.New(Name = Clean, Available = Available, Scope = Scope.Trim(), Notes = Notes.Trim())
+        Self.Capabilities = Self.Capabilities.Filter(C => C.Name != Clean).Append(Rec)
+        Rec
+    }
+
+    Relation AI_OS_Runtime.Check_Capability(Name: Text) -> Boolean : Read {
+        Found := Self.Capabilities.Find(C => C.Name == Name.Trim())
+        If Found == Null { False } Else { Found.Available }
+    }
+
+    Relation AI_OS_Runtime.Push_Context(Slot_ID: Text, Content: Text, Tokens: Number,
+        Origin: Text = "Observed", Pinned: Boolean = False) -> Record : Write {
+        Clean_ID := Slot_ID.Trim()
+        Must Clean_ID != "" and Content.Trim() != "" Else "Incomplete_Context_Slot"
+        Must Type_Of(Tokens) == "Number" and Tokens > 0 and Tokens <= Self.Max_Context_Tokens Else "Invalid_Token_Count"
+        Must ["Observed", "Retrieved", "Reconstructed", "User_Prompt"].Contains(Origin.Trim()) Else "Invalid_Origin"
+        Slot := Context_Slot.New(Slot_ID = Clean_ID, Content = Content.Trim(), Tokens = Tokens, Origin = Origin.Trim(), Pinned = Pinned)
+        Evicted := []
+        Next := Self.Active_Context.Filter(S => S.Slot_ID != Clean_ID).Append(Slot)
+        While Used_Tokens(Next) > Self.Max_Context_Tokens {
+            Victim := Next.Find(S => not S.Pinned and S.Slot_ID != Clean_ID)
+            Must Victim != Null Else "Pinned_Context_Overflow"
+            Next = Next.Filter(S => S.Slot_ID != Victim.Slot_ID)
+            Self.Archived_Context = Self.Archived_Context.Append(Victim)
+            Evicted = Evicted.Append(Victim.Slot_ID)
+        }
+        Self.Active_Context = Next
+        (Active_Tokens = Used_Tokens(Self.Active_Context), Evicted = Evicted, Active_Count = Self.Active_Context.Length())
+    }
+
+    Relation AI_OS_Runtime.Record_Interpretation(Request_ID: Text, Intent_Summary: Text,
+        Confidence: Number, Assumptions: List<Text> = [], Grounded: Boolean = True) -> Interpretation_Record : Write {
+        Must Request_ID.Trim() != "" and Intent_Summary.Trim() != "" Else "Incomplete_Interpretation"
+        Must Type_Of(Confidence) == "Number" and Confidence >= 0.0 and Confidence <= 1.0 Else "Confidence_Out_Of_Range"
+        Rec := Interpretation_Record.New(
+            Request_ID = Request_ID.Trim(),
+            Intent_Summary = Intent_Summary.Trim(),
+            Confidence = Confidence,
+            Assumptions = Assumptions,
+            Grounded = Grounded
+        )
+        Self.Interpretations = Self.Interpretations.Append(Rec)
+        Rec
+    }
+
+    Relation AI_OS_Runtime.Spawn_Process(Name: Text, Priority: Number = 0) -> OS_Process : Write {
+        Clean := Name.Trim()
+        Must Clean != "" Else "Missing_Process_Name"
+        PID := Self.Next_PID
+        Self.Next_PID = Self.Next_PID + 1
+        Proc := OS_Process.New(PID = PID, Name = Clean, State = "Ready", Priority = Priority)
+        Self.Processes = Self.Processes.Append(Proc)
+        Proc
+    }
+
+    Relation AI_OS_Runtime.Set_Process_State(PID: Number, State: Text) -> OS_Process : Write {
+        Clean := State.Trim()
+        Must ["Ready", "Running", "Waiting", "Stopped"].Contains(Clean) Else "Invalid_Process_State"
+        Proc := Self.Processes.Find(P => P.PID == PID)
+        Must Proc != Null Else "Unknown_PID"
+        Proc.State = Clean
+        Proc
+    }
+
+    Relation AI_OS_Runtime.Set_Env(Key: Text, Value: Text) -> Env_Entry : Write {
+        Clean_Key := Key.Trim()
+        Must Clean_Key != "" Else "Missing_Env_Key"
+        Entry := Env_Entry.New(Key = Clean_Key, Value = Value)
+        Self.Env = Self.Env.Filter(E => E.Key != Clean_Key).Append(Entry)
+        Entry
+    }
+
+    Relation AI_OS_Runtime.Get_Env(Key: Text) -> Text? : Read {
+        Found := Self.Env.Find(E => E.Key == Key.Trim())
+        If Found == Null { Null } Else { Found.Value }
+    }
+
+    Relation AI_OS_Runtime.Epistemic_Status() -> Record : Read {
+        (
+            Active_Slots = Self.Active_Context.Length(),
+            Active_Tokens = Used_Tokens(Self.Active_Context),
+            Max_Context_Tokens = Self.Max_Context_Tokens,
+            Archived_Slots = Self.Archived_Context.Length(),
+            Running_Processes = Self.Processes.Filter(P => P.State == "Running").Length()
+        )
+    }
+}

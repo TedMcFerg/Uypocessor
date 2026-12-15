@@ -1,0 +1,299 @@
+// @uypo-kind: test
+Import Test_Harness@"1.0.0" as T
+Import Time_And_Schedules@"1.0.0" as Time
+Import Spatial_Graph@"1.0.0" as Space
+Import Units_And_Quantities@"1.0.0" as Units
+Import Transformation_And_Recipes@"1.0.0" as Craft
+Import State_Machine@"1.0.0" as SM
+Import Policy_Engine@"1.0.0" as Pol
+Import Ledger_And_Exchange@"1.0.0" as Ledger
+Import Social_Relations@"1.0.0" as Social
+Import Goal_Deliberation@"1.0.0" as Goals
+Import Decision_Matrix@"1.0.0" as Decide
+
+Suite := T.Default_Test_Suite("Expanded library")
+
+Suite.Add_Case(T.Test_Case.New("time_schedules", "Logical clocks, bounded recurrence, cooldowns and atomic rollback", {
+    C := Time.Default_Clock("Farm_Clock", "hours", Start_At = 6, Units_Per_Day = 24)
+    C.Schedule("water", "Water beds", Due_At = 8, Interval = 4, Remaining_Runs = 2)
+    C.Schedule_In("cancel_me", "Temporary reminder", Delay = 3)
+    C.Cancel("cancel_me")
+    C.Register_Cooldown("pump", Duration = 5)
+    C.Trigger_Cooldown("pump")
+    Step := C.Advance(10)
+    C.Schedule("tiny", "Too frequent", Due_At = 17, Interval = 1)
+    [T.Assert_Eq(Step.Now, 16), T.Assert_Eq(Step.Day, 1), T.Assert_Eq(Step.Time_Of_Day, 16),
+        T.Assert_Eq(Step.Fired.Length(), 2), T.Assert_Eq(C.History.Length(), 2),
+        T.Assert_True(C.Is_Ready("pump")), T.Assert_Eq(C.Remaining_Cooldown("pump"), 0),
+        T.Assert_True(C.Has_Passed(16)),
+        T.Expect_Stall({ C.Advance(-1) }, "Negative_Duration"),
+        T.Expect_Stall({ C.Schedule("past", "Old", Due_At = 5) }, "Retroactive_Schedule"),
+        T.Expect_Stall({ C.Advance(100, Max_Firings = 8) }, "Recurrence_Limit_Exceeded"),
+        T.Assert_Eq(C.Now, 16),
+        T.Assert_Eq(Time.Span(4, "hours").Amount, 4)]
+}))
+
+Suite.Add_Case(T.Test_Case.New("spatial_graph", "Acyclic containment, lock gates, capacity and Dijkstra routing", {
+    M := Space.Default_Space("Haven")
+    M.Add_Node("region", "Valley", Kind = "Region")
+    M.Add_Node("barn", "Barn", Parent_ID = "region")
+    M.Add_Node("yard", "Yard", Parent_ID = "region")
+    M.Add_Node("shed", "Shed", Parent_ID = "region", Capacity = 1)
+    M.Add_Node("island", "Island")
+    M.Connect("p1", "barn", "yard", Cost = 2)
+    M.Connect("p2", "yard", "shed", Cost = 3, Locked = True, Key_Tag = "shed_key")
+    M.Connect("p3", "barn", "shed", Cost = 9)
+    M.Place_Entity("alex", "barn")
+    M.Place_Entity("bob", "yard")
+    No_Key := M.Shortest_Path("barn", "shed")
+    With_Key := M.Shortest_Path("barn", "shed", Keys = ["shed_key"])
+    M.Travel_Entity("alex", "shed", Keys = ["shed_key"])
+    [T.Assert_Eq(M.Ancestors_Of("barn"), ["region"]),
+        T.Assert_Eq(M.Children_Of("region").Length(), 3),
+        T.Expect_Stall({ M.Set_Parent("region", "barn") }, "Cyclic_Containment"),
+        T.Assert_Eq(No_Key.Total_Cost, 9),
+        T.Assert_Eq(With_Key.Path, ["barn", "yard", "shed"]),
+        T.Assert_Eq(With_Key.Total_Cost, 5),
+        T.Assert_Eq(M.Can_Reach("barn", "island"), False),
+        T.Expect_Stall({ M.Shortest_Path("barn", "island") }, "No_Route"),
+        T.Expect_Stall({ M.Move_Entity("bob", "shed") }, "Passage_Locked"),
+        T.Expect_Stall({ M.Move_Entity("bob", "shed", Keys = ["shed_key"]) }, "Capacity_Exceeded"),
+        T.Expect_Stall({ M.Move_Entity("bob", "island") }, "No_Direct_Passage"),
+        T.Assert_Eq(M.Locate_Entity("alex"), "shed"),
+        T.Assert_Eq(M.Occupants_Of("shed"), ["alex"])]
+}))
+
+Suite.Add_Case(T.Test_Case.New("units_quantities", "Explicit conversions, compound rates, intervals and dimension checks", {
+    R := Units.Standard_Registry()
+    R.Register("boards", "Lumber", 1)
+    R.Register("panels", "Assembly", 1)
+    Sum_L := R.Add(Units.Measure(1500, "mL"), Units.Measure(2, "L"), "L")
+    Temp_K := R.Convert(Units.Measure(0, "C"), "K")
+    Est := R.Apply_Rate(Units.Measure(10..12, "panels"), Units.Rate.New("Build", 4, "boards", "panels"))
+    Cmp_Overlap := R.Compare(Units.Measure(1..3, "L"), Units.Measure(2000, "mL"))
+    Cmp_Gt := R.Compare(Units.Measure(3, "L"), Units.Measure(2500, "mL"))
+    [T.Assert_Eq(Sum_L.Amount, 3.5),
+        T.Assert_Eq(Sum_L.Unit, "L"),
+        T.Assert_Eq(Temp_K.Amount, 273.15),
+        T.Assert_Eq([Est.Low, Est.High, Est.Unit], [40, 48, "boards"]),
+        T.Assert_Eq(Cmp_Overlap.Outcome, "Overlap"),
+        T.Assert_Eq(Cmp_Gt.Outcome, "Greater"),
+        T.Assert_True(R.Compatible("m", "cm")),
+        T.Assert_Eq(R.Compatible("L", "kg"), False),
+        T.Expect_Stall({ R.Convert(Units.Measure(2, "L"), "kg") }, "Dimension_Mismatch"),
+        T.Expect_Stall({ R.Add(Units.Measure(20, "C"), Units.Measure(10, "C")) }, "Affine_Unit_Not_Additive"),
+        T.Expect_Stall({ R.Lookup("furlongs") }, "Unknown_Unit")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("recipes_crafting", "Non-consumed catalysts, byproducts, capacity limits and atomic rollback", {
+    W := Craft.Default_Workshop("Barn_Shop")
+    W.Add_Stock("wood", "boards", 10)
+    W.Add_Stock("nails", "count", 20)
+    W.Add_Stock("saw", "tools", 1, Is_Catalyst = True)
+    W.Add_Stock("crate", "units", 0, Capacity = 2)
+    W.Register_Recipe(
+        "make_crate",
+        "Assemble Crate",
+        [Craft.Line("wood", "boards", 4), Craft.Line("nails", "count", 8)],
+        [Craft.Line("crate", "units", 1)],
+        [Craft.Line("saw", "tools", 1)],
+        [Craft.Line("shavings", "kg", 0.5)],
+        Duration = 2
+    )
+    W.Register_Recipe(
+        "need_kiln",
+        "Fire Brick",
+        [Craft.Line("wood", "boards", 2)],
+        [Craft.Line("brick", "units", 1)],
+        [Craft.Line("kiln", "tools", 1)]
+    )
+    Quote := W.Preview_Yield("make_crate", 2)
+    Run := W.Execute_Recipe("make_crate", 2)
+    [T.Assert_True(Quote.Can_Craft),
+        T.Assert_Eq(Quote.Duration, 4),
+        T.Assert_Eq(Run.Run_ID, "run-1"),
+        T.Assert_Eq(W.Level_Of("wood"), 2),
+        T.Assert_Eq(W.Level_Of("nails"), 4),
+        T.Assert_Eq(W.Level_Of("saw"), 1),
+        T.Assert_Eq(W.Level_Of("crate"), 2),
+        T.Assert_Eq(W.Level_Of("shavings"), 1.0),
+        T.Expect_Stall({ W.Execute_Recipe("need_kiln", 1) }, "Missing_Catalyst"),
+        T.Expect_Stall({ W.Execute_Recipe("make_crate", 1) }, "Insufficient_Inputs"),
+        T.Assert_Eq(W.Restock("wood", 4).Quantity, 6),
+        T.Assert_Eq(W.Restock("nails", 8).Quantity, 12),
+        T.Expect_Stall({ W.Execute_Recipe("make_crate", 1) }, "Capacity_Exceeded"),
+        T.Assert_Eq([W.Level_Of("wood"), W.Level_Of("nails"), W.Level_Of("crate")], [6, 12, 2]),
+        T.Expect_Stall({ W.Register_Recipe("free", "Nothing In", [], [Craft.Line("crate", "units", 1)]) }, "Missing_Recipe_Inputs")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("state_machine", "Guarded transitions, terminal states, reachability and clone isolation", {
+    M := SM.Default_Machine("Review", "Draft")
+    M.Add_State("Validated")
+    M.Add_State("Approved", Terminal = True)
+    M.Add_State("Orphan")
+    M.Add_Transition("Draft", "validate", "Validated", Required_Flags = ["tests_ok"], Blocked_Flags = ["dirty"])
+    M.Add_Transition("Validated", "approve", "Approved", Required_Flags = ["signed"])
+    Fresh := M.Clone_Fresh("Review_Copy")
+    M.Set_Flag("tests_ok")
+    M.Set_Flag("dirty")
+    Blocked := M.Can_Transition("validate")
+    M.Clear_Flag("dirty")
+    First := M.Step("validate", Note = "Passed")
+    Second := M.Step("approve", Extra_Flags = ["signed"])
+    [T.Assert_Eq(Blocked.Reason, "Guard_Failed_Blocked_Flag"),
+        T.Assert_Eq(First.To_State, "Validated"),
+        T.Assert_Eq(Second.To_State, "Approved"),
+        T.Assert_True(M.Is_Terminal()),
+        T.Assert_Eq(M.Available_Events(["signed"]), []),
+        T.Assert_Eq(M.History.Length(), 2),
+        T.Assert_Eq(M.Unreachable_States(), ["Orphan"]),
+        T.Assert_Eq(Fresh.Current_State, "Draft"),
+        T.Assert_Eq(Fresh.History.Length(), 0),
+        T.Expect_Stall({ M.Step("validate") }, "Terminal_State"),
+        T.Expect_Stall({ Fresh.Step("validate") }, "Guard_Failed_Missing_Flag"),
+        T.Expect_Stall({ Fresh.Step("approve") }, "Invalid_Transition"),
+        T.Expect_Stall({ M.Add_Transition("Approved", "reopen", "Draft") }, "Terminal_State_Cannot_Transition")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("policy_engine", "Default deny, deny-overrides, timed exemptions, conflicts and audit logs", {
+    P := Pol.Default_Rule_Set("Gate", "Deny_Overrides")
+    P.Add_Rule("r-allow", "Allow", "water", "greenhouse", Roles = ["gardener"], Priority = 100)
+    P.Add_Rule("r-deny", "Deny", "water", "greenhouse", Required_Tags = ["maintenance"], Priority = 200, Reason = "Shutoff")
+    P.Grant_Exemption("ex-1", "lee", "water", "greenhouse", Expires_At = 12, Granted_By = "ops", Overrides_Deny = True)
+    Default_Blocked := P.Evaluate(Pol.Request("guest", "water", "greenhouse"))
+    Allow_Gardener := P.Evaluate(Pol.Request("sam", "water", "greenhouse", Roles = ["gardener"]))
+    Deny_Maint := P.Evaluate(Pol.Request("sam", "water", "greenhouse", Roles = ["gardener"], Tags = ["maintenance"]))
+    Ex_Active := P.Evaluate(Pol.Request("lee", "water", "greenhouse", Tags = ["maintenance"], At_Time = 10))
+    Ex_Expired := P.Evaluate(Pol.Request("lee", "water", "greenhouse", Tags = ["maintenance"], At_Time = 12))
+    Prio := Pol.Default_Rule_Set("Prio_Gate", "Priority_First")
+    Prio.Add_Rule("low-deny", "Deny", "read", "vault", Priority = 50)
+    Prio.Add_Rule("high-allow", "Allow", "read", "vault", Roles = ["auditor"], Priority = 200)
+    Prio_Ok := Prio.Evaluate(Pol.Request("ada", "read", "vault", Roles = ["auditor"]))
+    [T.Assert_Eq(Default_Blocked.Allowed, False),
+        T.Assert_Eq(Default_Blocked.Reason, "Default_Deny"),
+        T.Assert_True(Allow_Gardener.Allowed),
+        T.Assert_Eq(Deny_Maint.Allowed, False),
+        T.Assert_Eq(Deny_Maint.Reason, "Shutoff"),
+        T.Assert_True(Ex_Active.Allowed),
+        T.Assert_Eq(Ex_Active.Exemption_ID, "ex-1"),
+        T.Assert_Eq(Ex_Expired.Allowed, False),
+        T.Assert_Eq(P.Check_Conflicts().Length(), 1),
+        T.Assert_True(Prio_Ok.Allowed),
+        T.Expect_Stall({ P.Require(Pol.Request("guest", "water", "greenhouse")) }, "Policy_Denied"),
+        T.Assert_Eq(P.Audit_Log.Length(), 1),
+        T.Expect_Stall({ P.Grant_Exemption("ex-bad", "*", "water", "greenhouse", 20, "ops") }, "Wildcard_Exemption_Forbidden")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("ledger_exchange", "Double-entry zero-sum postings, escrow holds, refunds and overdraft guards", {
+    L := Ledger.Default_Ledger("Market", "credits")
+    L.Open_Account("mint", "Treasury", Allow_Overdraft = True)
+    L.Open_Account("alice", "Alice")
+    L.Open_Account("bob", "Bob")
+    L.Transfer("mint", "alice", 100, "Funding")
+    L.Hold_Escrow("e1", "alice", "bob", 40, "Crate order")
+    L.Hold_Escrow("e2", "alice", "bob", 20, "Optional add-on")
+    Avail_Held := L.Available_Of("alice")
+    L.Refund_Escrow("e2")
+    L.Release_Escrow("e1")
+    Audit := L.Audit_Balance()
+    [T.Assert_Eq(Avail_Held, 40),
+        T.Assert_Eq(L.Balance_Of("alice"), 60),
+        T.Assert_Eq(L.Available_Of("alice"), 60),
+        T.Assert_Eq(L.Balance_Of("bob"), 40),
+        T.Assert_True(Audit.Balanced),
+        T.Assert_Eq(Audit.Net_Balance, 0),
+        T.Assert_Eq(Audit.Active_Escrows, 0),
+        T.Expect_Stall({ L.Post_Balanced("bad", [Ledger.Leg("alice", -10), Ledger.Leg("bob", 5)]) }, "Unbalanced_Entry"),
+        T.Expect_Stall({ L.Transfer("alice", "bob", 61) }, "Insufficient_Funds"),
+        T.Expect_Stall({ L.Release_Escrow("e1") }, "Escrow_Not_Held")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("social_relations", "Asymmetric ties, promise fulfillment and breach penalties, factions and reputation", {
+    N := Social.Default_Network("Town")
+    N.Register_Agent("mara")
+    N.Register_Agent("tomas")
+    N.Register_Agent("elena")
+    N.Create_Faction("guild", "Guild", ["mara", "elena"])
+    N.Set_Tie("mara", "tomas", Trust = 0.2, Familiarity = 0.2)
+    N.Set_Tie("elena", "tomas", Trust = 0.4, Familiarity = 0.5)
+    N.Make_Promise("p1", "tomas", "mara", "Deliver boards", Weight = 0.3)
+    N.Make_Promise("p2", "tomas", "elena", "Repair roof", Weight = 0.4)
+    F1 := N.Fulfill_Commitment("p1")
+    B2 := N.Break_Commitment("p2")
+    Rep := N.Reputation_Of("tomas")
+    Standing := N.Faction_Standing("tomas", "guild")
+    [T.Assert_Eq(F1.Updated_Trust, 0.5),
+        T.Assert_True(Abs(B2.Updated_Trust + 0.2) < 0.0001),
+        T.Expect_Stall({ N.Get_Tie("tomas", "mara") }, "Unknown_Tie"),
+        T.Assert_Eq(Rep.Fulfilled, 1),
+        T.Assert_Eq(Rep.Broken, 1),
+        T.Assert_Eq(Rep.Reliability, 0.5),
+        T.Assert_Eq(Standing.Evaluators, 2),
+        T.Assert_Eq(Standing.Label, "Neutral"),
+        T.Expect_Stall({ N.Fulfill_Commitment("p2") }, "Commitment_Not_Open"),
+        T.Expect_Stall({ N.Set_Tie("mara", "mara", 0.5) }, "Self_Tie_Forbidden")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("goal_deliberation", "Subgoal depth limits, hysteresis, plan repair, suspension and explicit drops", {
+    A := Goals.Default_Deliberation("Ops", Switch_Margin = 0.2, Max_Stalls = 1, Max_Depth = 1)
+    A.Adopt_Goal("root", "Upgrade station", Priority = 0.7, Urgency = 0.7)
+    A.Adopt_Goal("sub", "Prep mounts", Priority = 0.6, Urgency = 0.6, Parent_ID = "root")
+    A.Add_Step("sub", "s1", "Bolt rails")
+    A.Adopt_Goal("rival", "Close competitor", Priority = 0.7, Urgency = 0.7)
+    A.Add_Step("rival", "r1", "Check rival")
+    Pick1 := A.Select_Intention()
+    // After picking rival (0.7), adopting slightly higher 0.75 stays held by 0.2 hysteresis!
+    A.Adopt_Goal("slight", "Slightly higher", Priority = 0.75, Urgency = 0.75)
+    Hold := A.Select_Intention()
+    Repair := A.Handle_Stall("Tool missing", "r0", "Fetch wrench")
+    Suspend := A.Handle_Stall("Wrench broken")
+    A.Resume_Goal("rival")
+    A.Drop_Goal("slight", "Deferred to next cycle")
+    [T.Assert_Eq(Pick1.Intention_ID, "rival"),
+        T.Assert_Eq(Hold.Intention_ID, "rival"),
+        T.Assert_Eq(Hold.Reason, "Held_By_Hysteresis"),
+        T.Assert_Eq(Repair.Action, "Repaired"),
+        T.Assert_Eq(Suspend.Action, "Suspended"),
+        T.Expect_Productive_Stall(Suspend.Marker, "Replan_Required"),
+        T.Expect_Stall({ A.Adopt_Goal("deep", "Too deep", 0.5, 0.5, Parent_ID = "sub") }, "Subgoal_Depth_Exceeded"),
+        T.Expect_Stall({ A.Drop_Goal("sub", "  ") }, "Missing_Drop_Reason")]
+}))
+
+Suite.Add_Case(T.Test_Case.New("decision_matrix", "Hard vetoes, interval rankings, clear-winner checks and sensitivity flips", {
+    D := Decide.Default_Table("Power")
+    D.Add_Criterion("rel", "Reliability", Weight = 3, Direction = "Maximize")
+    D.Add_Criterion("cost", "Cost", Weight = 2, Direction = "Minimize")
+    D.Add_Criterion("emit", "Emissions", Weight = 1, Direction = "Minimize")
+    D.Add_Constraint("cap", "emit", "<=", 20)
+    D.Add_Option("solar", "Solar")
+    D.Add_Option("wind", "Wind")
+    D.Add_Option("diesel", "Diesel")
+    D.Score("solar", "rel", 82..90)
+    D.Score("solar", "cost", 18..22)
+    D.Score("solar", "emit", 2)
+    D.Score("wind", "rel", 68..78)
+    D.Score("wind", "cost", 12..16)
+    D.Score("wind", "emit", 3)
+    D.Score("diesel", "rel", 95)
+    D.Score("diesel", "cost", 10)
+    D.Score("diesel", "emit", 85)
+    Veto_Info := D.Filter_Vetoed()
+    Mid_Rank := D.Rank_Options("Mid")
+    Pess_Rank := D.Rank_Options("Pessimistic")
+    Sens := D.Sensitivity_Check("cost")
+    D.Add_Option("incomplete", "Unscored")
+    [T.Assert_Eq(Veto_Info.Eligible, ["solar", "wind"]),
+        T.Assert_Eq(Veto_Info.Vetoed.Length(), 1),
+        T.Assert_Eq(Mid_Rank.Winner, "solar"),
+        T.Assert_Eq(Mid_Rank.Clear_Winner, False),
+        T.Assert_Eq(Pess_Rank.Winner, "solar"),
+        T.Assert_True(Sens.Can_Flip),
+        T.Assert_True(Sens.Flip_Weight > 2),
+        T.Expect_Stall({ D.Check_Option("incomplete") }, "Missing_Score"),
+        T.Expect_Stall({ D.Score("solar", "emit", 5) }, "Duplicate_Score")]
+}))
+
+Report := Suite.Run_Suite()
+Must Report.All_Passed Else Stall(Reason = "Dictionary_Test_Failed",
+    Detail = Report.Results.Filter(Run => Run.Status != "Passed").Map(Run => Run.Case_ID + " " + Run.Error_Detail).Join(", "))
+Report

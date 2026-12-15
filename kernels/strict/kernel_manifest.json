@@ -1,0 +1,39 @@
+{
+  "id": "strict",
+  "kernel_version": "0.2.0",
+  "protocol_version": "0.2.0",
+  "language": "Uypocode",
+  "supported_languages": ["6.1", "7.0"],
+  "name": "Strict Deterministic Kernel",
+  "description": "Zero-LLM deterministic Uypocode runner for pure calculations, atomic transactions, planning, and repeatable audits.",
+  "kernel_module": "kernel/runtime_kernel.uypo",
+  "dictionary_paths": ["dictionaries"],
+  "catalog_paths": ["catalog", "../Dictionaries"],
+  "kernels_dir": "kernels",
+  "uypos_dir": "uypos",
+  "workspace_dir": "workspace",
+  "default_workspace": "workspace/strict.db",
+  "llm": {
+    "provider": "none",
+    "model": null,
+    "context_window": 4096,
+    "max_output_tokens": 256,
+    "timeout_seconds": 60,
+    "temperature": 0.0,
+    "confidence_threshold": 1.0
+  },
+  "pipeline": {
+    "mode": "strict_deterministic",
+    "verify_narration_against_committed_state": true,
+    "revisit_open_notes_after_turn": false,
+    "defer_on_block_default": false,
+    "max_batch_proposals": 1,
+    "max_steps": 100000,
+    "max_chunk_passes": 0
+  },
+  "guardrails": [
+    "No LLM calls are executed; all expressions must be deterministic Uypocode.",
+    "Failed submissions roll back atomically without leaving partial mutations.",
+    "Workspace state and SQLite journal remain fully reproducible offline."
+  ]
+}

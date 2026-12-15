@@ -1,0 +1,169 @@
+// @uypo-kind: dictionary
+// Reduced from Uypocode_NVP_Dictionary_v0_1.md (Nondualistic Virtual Physicalism)
+Dictionary NVP {
+    "Nondualistic Virtual Physicalism: patterns, physical realizations, continuity assessments, and auditable experience claims."
+    Version = "1.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [
+        Physical_System, Pattern, Realization_Link, Identity_Assessment,
+        Experience_Claim, NVP_Ledger, Default_NVP_Ledger
+    ]
+
+    Boundary {
+        Models = "Patterns, physical substrate realizations, continuity/identity assessments, and warrant-checked experience claims"
+        Does_Not_Grant = ["Metaphysical_Proof", "Personal_Identity_Continuity", "Verified_Phenomenal_Experience", "Mind_Upload_Claim"]
+    }
+
+    Structure Physical_System : Read_Only {
+        System_ID: Text
+        Label: Text
+        Substrate_Kind: Text = "Silicon"
+        Notes: Text = ""
+    }
+
+    Structure Pattern : Read_Only {
+        Pattern_ID: Text
+        Label: Text
+        Domain: Text = "Information"
+        Signature: Text = ""
+    }
+
+    Structure Realization_Link : Read_Only {
+        Link_ID: Text
+        Pattern_ID: Text
+        System_ID: Text
+        Fidelity: Number = 1.0
+        Status: Text = "Recorded"
+    }
+
+    Structure Identity_Assessment : Read_Only {
+        Assessment_ID: Text
+        Source_ID: Text
+        Candidate_ID: Text
+        Same_Pattern: Boolean
+        Continuous_Identity: Boolean
+        Basis: Text
+    }
+
+    Structure Experience_Claim : Read_Only {
+        Claim_ID: Text
+        Target_ID: Text
+        Statement: Text
+        Status: Text = "Open"
+        Warrant: Text = ""
+    }
+
+    Structure NVP_Ledger : Extensible {
+        Name: Text = "NVP_Inquiry"
+        Systems: List<Physical_System> = []
+        Patterns: List<Pattern> = []
+        Realizations: List<Realization_Link> = []
+        Assessments: List<Identity_Assessment> = []
+        Claims: List<Experience_Claim> = []
+    }
+
+    Function Default_NVP_Ledger(Name: Text = "NVP_Inquiry") -> NVP_Ledger : Pure {
+        Must Name.Trim() != "" Else "Missing_Ledger_Name"
+        NVP_Ledger.New(Name = Name.Trim())
+    }
+
+    Relation NVP_Ledger.Register_System(System_ID: Text, Label: Text,
+        Substrate_Kind: Text = "Silicon", Notes: Text = "") -> Physical_System : Write {
+        Clean := System_ID.Trim()
+        Must Clean != "" and Label.Trim() != "" Else "Incomplete_System"
+        Must not Self.Systems.Any(S => S.System_ID == Clean) Else "Duplicate_System_ID"
+        Item := Physical_System.New(System_ID = Clean, Label = Label.Trim(), Substrate_Kind = Substrate_Kind.Trim(), Notes = Notes.Trim())
+        Self.Systems = Self.Systems.Append(Item)
+        Item
+    }
+
+    Relation NVP_Ledger.Register_Pattern(Pattern_ID: Text, Label: Text,
+        Domain: Text = "Information", Signature: Text = "") -> Pattern : Write {
+        Clean := Pattern_ID.Trim()
+        Must Clean != "" and Label.Trim() != "" Else "Incomplete_Pattern"
+        Must not Self.Patterns.Any(P => P.Pattern_ID == Clean) Else "Duplicate_Pattern_ID"
+        Item := Pattern.New(Pattern_ID = Clean, Label = Label.Trim(), Domain = Domain.Trim(), Signature = Signature.Trim())
+        Self.Patterns = Self.Patterns.Append(Item)
+        Item
+    }
+
+    Relation NVP_Ledger.Record_Realization(Link_ID: Text, Pattern_ID: Text, System_ID: Text,
+        Fidelity: Number = 1.0) -> Realization_Link : Write {
+        Clean_ID := Link_ID.Trim()
+        P_ID := Pattern_ID.Trim()
+        S_ID := System_ID.Trim()
+        Must Clean_ID != "" Else "Missing_Link_ID"
+        Must not Self.Realizations.Any(R => R.Link_ID == Clean_ID) Else "Duplicate_Link_ID"
+        Must Self.Patterns.Any(P => P.Pattern_ID == P_ID) Else "Unknown_Pattern"
+        Must Self.Systems.Any(S => S.System_ID == S_ID) Else "Unknown_System"
+        Must Type_Of(Fidelity) == "Number" and Fidelity >= 0.0 and Fidelity <= 1.0 Else "Fidelity_Out_Of_Range"
+        Link := Realization_Link.New(Link_ID = Clean_ID, Pattern_ID = P_ID, System_ID = S_ID, Fidelity = Fidelity, Status = "Recorded")
+        Self.Realizations = Self.Realizations.Append(Link)
+        Link
+    }
+
+    Relation NVP_Ledger.Assess_Identity(Assessment_ID: Text, Source_ID: Text, Candidate_ID: Text,
+        Same_Pattern: Boolean, Continuous_Identity: Boolean, Basis: Text) -> Identity_Assessment : Write {
+        Must Assessment_ID.Trim() != "" and Basis.Trim() != "" Else "Incomplete_Assessment"
+        Must not Self.Assessments.Any(A => A.Assessment_ID == Assessment_ID.Trim()) Else "Duplicate_Assessment_ID"
+        Item := Identity_Assessment.New(
+            Assessment_ID = Assessment_ID.Trim(),
+            Source_ID = Source_ID.Trim(),
+            Candidate_ID = Candidate_ID.Trim(),
+            Same_Pattern = Same_Pattern,
+            Continuous_Identity = Continuous_Identity,
+            Basis = Basis.Trim()
+        )
+        Self.Assessments = Self.Assessments.Append(Item)
+        Item
+    }
+
+    Relation NVP_Ledger.Record_Experience_Claim(Claim_ID: Text, Target_ID: Text, Statement: Text,
+        Status: Text = "Open", Warrant: Text = "") -> Experience_Claim : Write {
+        Clean_ID := Claim_ID.Trim()
+        Clean_Status := Status.Trim()
+        Must Clean_ID != "" and Target_ID.Trim() != "" and Statement.Trim() != "" Else "Incomplete_Claim"
+        Must not Self.Claims.Any(C => C.Claim_ID == Clean_ID) Else "Duplicate_Claim_ID"
+        Must ["Open", "Supported_Behaviorally", "Unverified", "Rejected"].Contains(Clean_Status) Else "Invalid_Claim_Status"
+        Item := Experience_Claim.New(
+            Claim_ID = Clean_ID,
+            Target_ID = Target_ID.Trim(),
+            Statement = Statement.Trim(),
+            Status = Clean_Status,
+            Warrant = Warrant.Trim()
+        )
+        Self.Claims = Self.Claims.Append(Item)
+        Item
+    }
+
+    // Core NVP read operations distilled from the v0.1 specification.
+    Relation NVP_Ledger.NVP_Recorded_Realizations(Pattern_ID: Text) -> List<Realization_Link> : Read {
+        P_ID := Pattern_ID.Trim()
+        Must Self.Patterns.Any(P => P.Pattern_ID == P_ID) Else "Unknown_Pattern"
+        Self.Realizations.Filter(R => R.Pattern_ID == P_ID)
+    }
+
+    Relation NVP_Ledger.NVP_Same_Target(System_A: Text, System_B: Text) -> Record : Read {
+        A := System_A.Trim()
+        B := System_B.Trim()
+        Must Self.Systems.Any(S => S.System_ID == A) and Self.Systems.Any(S => S.System_ID == B) Else "Unknown_System"
+        Shared := []
+        Self.Patterns.Each(P) {
+            Has_A := Self.Realizations.Any(R => R.Pattern_ID == P.Pattern_ID and R.System_ID == A)
+            Has_B := Self.Realizations.Any(R => R.Pattern_ID == P.Pattern_ID and R.System_ID == B)
+            If Has_A and Has_B {
+                Shared = Shared.Append(P.Pattern_ID)
+            }
+        }
+        (System_A = A, System_B = B, Shared_Patterns = Shared, Pattern_Overlap = not Shared.Is_Empty())
+    }
+
+    Relation NVP_Ledger.NVP_Claim_Status(Claim_ID: Text) -> Record : Read {
+        Found := Self.Claims.Find(C => C.Claim_ID == Claim_ID.Trim())
+        Must Found != Null Else "Unknown_Claim"
+        (Claim_ID = Found.Claim_ID, Target_ID = Found.Target_ID, Status = Found.Status, Warrant = Found.Warrant)
+    }
+}

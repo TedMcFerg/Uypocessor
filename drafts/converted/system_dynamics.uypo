@@ -1,0 +1,163 @@
+// @uypo-kind: dictionary
+// Reduced & combined from Uypocode_Systems_Dictionary_v0_1.md + Uypocode_Recursion_Dictionary_v0_1.md
+Dictionary System_Dynamics {
+    "Reinforcing and balancing feedback loops, delay pipes, resilience/collapse thresholds, and attractor detection."
+    Version = "1.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [
+        System_Variable, Feedback_Loop, Delay_Pipe,
+        Dynamic_System, Default_System, New_Delay_Pipe
+    ]
+
+    Boundary {
+        Models = "Discrete-step reinforcing/balancing feedback loops, fixed-lag delay pipes, safe operating bounds, collapse detection, and loop dominance"
+        Does_Not_Grant = ["Continuous_ODE_Solver", "Unbounded_Runaway_Recursion", "Hidden_Stochastic_Noise"]
+    }
+
+    Structure System_Variable : Extensible {
+        Var_ID: Text
+        Value: Number
+        Min_Safe: Number? = Null
+        Max_Safe: Number? = Null
+        History: List<Number> = []
+    }
+
+    Structure Feedback_Loop : Read_Only {
+        Loop_ID: Text
+        Var_ID: Text
+        Kind: Text
+        Gain: Number
+        Target: Number = 0
+        Delay_ID: Text? = Null
+    }
+
+    Structure Delay_Pipe : Extensible {
+        Delay_ID: Text
+        Lag_Steps: Number = 1
+        Buffer: List<Number> = []
+    }
+
+    Structure Dynamic_System : Extensible {
+        Name: Text = "System"
+        Step_Number: Number = 0
+        Variables: List<System_Variable> = []
+        Loops: List<Feedback_Loop> = []
+        Delays: List<Delay_Pipe> = []
+    }
+
+    Function Default_System(Name: Text = "System") -> Dynamic_System : Pure {
+        Must Name.Trim() != "" Else "Missing_System_Name"
+        Dynamic_System.New(Name = Name.Trim())
+    }
+
+    Function New_Delay_Pipe(Delay_ID: Text, Lag_Steps: Number, Initial_Value: Number = 0) -> Delay_Pipe : Pure {
+        Must Delay_ID.Trim() != "" Else "Missing_Delay_ID"
+        Must Type_Of(Lag_Steps) == "Number" and Lag_Steps >= 1 and Lag_Steps % 1 == 0 and Lag_Steps <= 64 Else "Invalid_Lag_Steps"
+        Buf := []
+        Lag_Steps.Times(I) { Buf = Buf.Append(Initial_Value) }
+        Delay_Pipe.New(Delay_ID = Delay_ID.Trim(), Lag_Steps = Lag_Steps, Buffer = Buf)
+    }
+
+    Relation Delay_Pipe.Push_And_Read(Incoming: Number) -> Number : Write {
+        Must Type_Of(Incoming) == "Number" Else "Invalid_Delay_Value"
+        Delayed := Self.Buffer.First()
+        Self.Buffer = Self.Buffer.Slice(1).Append(Incoming)
+        Delayed
+    }
+
+    Relation Dynamic_System.Add_Variable(Var_ID: Text, Initial: Number,
+        Min_Safe: Number? = Null, Max_Safe: Number? = Null) -> System_Variable : Write {
+        Clean := Var_ID.Trim()
+        Must Clean != "" Else "Missing_Variable_ID"
+        Must not Self.Variables.Any(V => V.Var_ID == Clean) Else "Duplicate_Variable_ID"
+        Must Type_Of(Initial) == "Number" Else "Invalid_Initial_Value"
+        If Min_Safe != Null and Max_Safe != Null {
+            Must Min_Safe <= Max_Safe Else "Invalid_Safe_Bounds"
+        }
+        V := System_Variable.New(Var_ID = Clean, Value = Initial, Min_Safe = Min_Safe, Max_Safe = Max_Safe, History = [Initial])
+        Self.Variables = Self.Variables.Append(V)
+        V
+    }
+
+    Relation Dynamic_System.Add_Delay(Delay_ID: Text, Lag_Steps: Number, Initial_Value: Number = 0) -> Delay_Pipe : Write {
+        Must not Self.Delays.Any(D => D.Delay_ID == Delay_ID.Trim()) Else "Duplicate_Delay_ID"
+        Pipe := New_Delay_Pipe(Delay_ID, Lag_Steps, Initial_Value)
+        Self.Delays = Self.Delays.Append(Pipe)
+        Pipe
+    }
+
+    Relation Dynamic_System.Add_Loop(Loop_ID: Text, Var_ID: Text, Kind: Text, Gain: Number,
+        Target: Number = 0, Delay_ID: Text? = Null) -> Feedback_Loop : Write {
+        Clean_ID := Loop_ID.Trim()
+        Clean_Var := Var_ID.Trim()
+        Clean_Kind := Kind.Trim()
+        Must Clean_ID != "" Else "Missing_Loop_ID"
+        Must not Self.Loops.Any(L => L.Loop_ID == Clean_ID) Else "Duplicate_Loop_ID"
+        Must Self.Variables.Any(V => V.Var_ID == Clean_Var) Else "Unknown_Variable"
+        Must ["Reinforcing", "Balancing"].Contains(Clean_Kind) Else "Invalid_Loop_Kind"
+        Must Type_Of(Gain) == "Number" and Gain >= 0.0 Else "Invalid_Gain"
+        Clean_Delay := If Delay_ID == Null { Null } Else { Delay_ID.Trim() }
+        If Clean_Delay != Null {
+            Must Self.Delays.Any(D => D.Delay_ID == Clean_Delay) Else "Unknown_Delay"
+        }
+        Loop := Feedback_Loop.New(Loop_ID = Clean_ID, Var_ID = Clean_Var, Kind = Clean_Kind, Gain = Gain, Target = Target, Delay_ID = Clean_Delay)
+        Self.Loops = Self.Loops.Append(Loop)
+        Loop
+    }
+
+    Relation Dynamic_System.Step() -> Record : Write {
+        Transaction {
+            Dominant_ID := Null
+            Dominant_Mag := -1
+            Deltas := []
+            Self.Variables.Each(V) {
+                Net_Delta := 0
+                Self.Loops.Each(L) {
+                    If L.Var_ID == V.Var_ID {
+                        Sensed := If L.Delay_ID == Null {
+                            V.Value
+                        } Else {
+                            Pipe := Self.Delays.Find(D => D.Delay_ID == L.Delay_ID)
+                            Pipe.Push_And_Read(V.Value)
+                        }
+                        Contrib := If L.Kind == "Reinforcing" {
+                            Sensed * L.Gain
+                        } Else {
+                            (L.Target - Sensed) * L.Gain
+                        }
+                        Net_Delta = Net_Delta + Contrib
+                        If Abs(Contrib) > Dominant_Mag {
+                            Dominant_Mag = Abs(Contrib)
+                            Dominant_ID = L.Loop_ID
+                        }
+                    }
+                }
+                Deltas = Deltas.Append((Var_ID = V.Var_ID, Delta = Net_Delta))
+            }
+            Deltas.Each(Row) {
+                V := Self.Variables.Find(Item => Item.Var_ID == Row.Var_ID)
+                V.Value = V.Value + Row.Delta
+                V.History = V.History.Append(V.Value)
+            }
+            Self.Step_Number = Self.Step_Number + 1
+            (Step = Self.Step_Number, Dominant_Loop = Dominant_ID, Resilience = Self.Assess_Resilience())
+        }
+    }
+
+    Relation Dynamic_System.Assess_Resilience() -> Record : Read {
+        Violations := []
+        Self.Variables.Each(V) {
+            If V.Min_Safe != Null and V.Value < V.Min_Safe {
+                Violations = Violations.Append((Var_ID = V.Var_ID, Bound = "Min_Safe", Value = V.Value, Limit = V.Min_Safe))
+            }
+            If V.Max_Safe != Null and V.Value > V.Max_Safe {
+                Violations = Violations.Append((Var_ID = V.Var_ID, Bound = "Max_Safe", Value = V.Value, Limit = V.Max_Safe))
+            }
+        }
+        Status := If Violations.Is_Empty() { "Stable" } Else { "Collapsed" }
+        (Status = Status, Violations = Violations)
+    }
+}

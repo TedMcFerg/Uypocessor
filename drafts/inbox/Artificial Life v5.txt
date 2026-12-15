@@ -1,0 +1,89 @@
+﻿Artificial Life        
+        At what point should a machine be considered alive? Would the appearance and behavior of life make something alive or would this just be an emulation of life? If you designed and built a robot that appeared to act like life in every way, would it be alive? While our current technology doesn’t act alive, it is becoming more lifelike with every year. There are many possible types of artificial systems that each display different aspects of life. 
+
+
+In order to understand what it would take for a machine to be alive we must first examine what makes biological organisms alive.
+
+
+What is life?
+Looking at Earth’s examples, we can divide life into three domains or five kingdoms, but taxonomies vary. The five kingdoms of life are: bacteria, protists, fungi, plants and animals. While each has unique characteristics they all share an origin and specific traits. We can make a list of the characteristics: growth, metabolism, response to stimuli, reproduction and genetic adaptation. However this checklist doesn't help us understand exactly what life is, just to differentiate between living or nonliving. The difficulty in comprehending the nature of life stems from the complexity of a single cell and diversity of all living things.  
+Biology appears to have been built from the bottom up, requiring function at the lowest levels before building up into larger scales. Living organisms are essentially tiny biomechanical machines with strict requirements. They have a phospholipid bilayer that forms the membrane containing the cell. They are composed of organic material forming cellular structures and organelles. They have their genetic information encoded in DNA or RNA, much of which is shared between all living organisms. Each cell creates proteins from RNA sequences that will fold into complex 3D shapes. It is difficult to directly observe many cell processes and interactions that go on.
+The origin of life, called abiogenesis, likely arose from chemical evolution. Early Earth conditions were extremely different compared to today's. It is difficult to determine the exact nature of abiogenesis because there is no way to directly observe that time period. There are specific thermodynamic considerations about how organic molecules can begin replicating, but once started they became prolific. Prions are self replicating proteins which were precursors to RNA and simple single celled life. Whichever systems are able to replicate will continue to survive and spread. Then through a process of natural selection and random mutation the organisms evolve over time. -----------
+The conditions produced life somehow. The sun shining on a shallow sea with the proper organic compounds floating in the primordial soup. Given enough time and energy, 
+the dynamic system dissipates energy. 
+
+
+What is an artificial system?
+An artificial system is one that could not arise through natural processes alone, but is designed or influenced by another system with intention. It can be difficult to define the exact line between human made and natural. Once you get to computer or machine, the system is certainly artificial, but humans directly or indirectly influence all systems on Earth. Made by humans isn’t satisfactory and created by an intelligence is just more general. While the challenges of creating artificial life is very different than that of artificial intelligence, it could be argued that a conscious being is alive even without a body or traits of life.
+        It is difficult to discuss general artificial systems because they are everywhere in our lives. Every part of the modern human environment is artificial. We’ve been shaping our environment and other organisms for countless generations. We are however able to define what a system is and there is a both a systems science and engineering(Video link) fields of study. I’ve divided the relevant artificial systems into three categories; virtual, electromechanical and synthetic biochemical.
+Artificial systems are usually designed from the top down, beginning with a design. Parts are then assembled to create a whole in order to fulfill a purpose. The design is created with the intent of having a specific function. Undergoing many changes from prototype to working product to the updated versions. The first two relevant systems are based on inorganic material. Computers and robots are excellent examples, representing the digital and material systems. However both these system incorporate software and hardware elements, making it difficult to separate the two. 
+
+
+        Virtual systems
+        Running a software program takes memory and processing elements. There are countless ways to design a computer, but they all do essentially the same thing. Keeping track of electrical charges in an electronic system, and performing math operations using bits and boolean logic. It's not necessary to use electricity or binary in a computer design, but they have proven to be the most effective. The computer design has vastly improved in the last hundred years, and considering that it took nature billions of years to create the human brain, the computer has much unreached potential. The internet also greatly complicates matters of virtual systems.
+Computer simulations use abstract representation to model the state of the system and transition through time. Maintaining in memory the present state and calculating the interactions between components to determine the next state. Large scale simulations are computationally expensive, but become more feasible with every year. There are genetic algorithms for mutating the design of virtual objects. These objects then evolve over generations to optimize based on the performance metric. A virtual species would have all of the same traits as biological life within its virtual environment, but many would hesitate to call it a living being. To claim that a program is alive would require extraordinary proof, but there is no reason why it can’t be. A computer virus that mutates and propagates exhibits the traits of life, but like its biological counterpart, it requires a host in order to spread.
+
+
+        Electromechanical systems
+        Machines have dramatically changed humanity. Most machinery is vastly different than life and it is difficult to imagine calling a robot alive. The most difficult traits to replicate in machines are growth, reproduction and genetic adaptation. There is no reason why a machine couldn’t have these specific traits of life, but they are not easily incorporated into a design. A robot that creates copies of itself would be ideal, but the components needed for manufacturing them do not occur naturally. A self replicating nanobot would require less material, but creates a control problem. This becomes especially scary with adaptation as the only priority is replication. There are many science fiction stories exploring these dangers.
+        We often ascribe life to our technology, for instance saying that our car or phone died. There is a direct metaphor between living and machine systems, but to claim that your car is alive requires stringent proof. It isn’t necessary for the car to mate and reproduce, because that isn’t the machine life cycle. Looking at the automobile as a genus, there are different makes and models that uniquely identify each species and each year a slightly altered model is released. The new design and manufacturing all require intensive human labor. Perhaps this is the strongest reason that the car isn’t alive, because every aspect relies on us humans to create and operate. Automating the factory and operation would make the machines more independent from us, but raises more questions.
+
+
+Synthetic biology
+        All organisms are made of the same biochemicals and share a large part of their DNA. We have been artificially selecting organisms for desired traits since before recorded history. Presently we are able to directly modify life using genetic engineering. Neither case is considered to create artificial life, mostly because it relies on the DNA that was already present in nature. The division between natural and artificial blurs as we gain greater control over biological systems. How much of an organism's genome would we need to alter before we consider it a synthetic lifeform? Splicing together the DNA of multiple organisms would create something unnatural, but would you consider this artificial life?
+        Creating an artificial biochemical machine or computer would be impressive, but not necessarily alive. A complex molecule designed with a specific function would be synthetic, but doesn’t satisfy any of the requirements of life. A biological neural computer, although using living cells, wouldn’t  be a living system as it requires intensive care to maintain homeostasis. These could eventually be subsystems of a larger living system. 
+
+
+Concluding remarks
+        Humans have been trying to grasp the nature of life since we became self aware.        Our comprehension is limited by our language and understanding of biological systems. A physicist understands life(England link) as a self replicating and adapting pattern that dissipates energy. A biologist defines life(Link Book) as an organism with a set of behaviors and characteristics, emerging from the genetic encoding, which leads to propagation of the species. It then follows that an artificial system may be considered alive once it exhibits all of the traits of life. This is unsatisfactory because the exact characteristics of biological life may not be present in artificial life because of the difference in the nature of the two systems.
+Artificial life may be an inevitable outcome as intelligent species develop technology. We create artificial systems to function as designed, but with automated adaptation there will be new designs that we never imagined. There is a growing need to understand artificial life before it evolves out of our control, because the precursors to artificial life are all around us. Replicating nanobots are the simplest and potentially the most dangerous form of physical artificial life. An android with human level intelligence and function would be able to replace human workers. Both of those systems would be alive, but with the same diversity found in biological life.
+
+
+
+
+
+
+
+
+ 
+artificial intelligence leading to consciousness, difficult to argue a person isn’t alive.
+
+
+
+
+Artificial systems very different than biological so directly relating the two may not be satisfactory. Emulation and simulation of life are the most straightforward but don't play to the strengths of machines.
+
+
+
+
+By the nature of life, any artificial life would be driven to adapt so that it survives, which may seek to neutralize any threats, i.e. us.
+Control problem and accelerating adaptation. Nanobots and viruses
+Dangerous but rewarding to creating artificial life, fulfills and function but no control of design. We trade control for automation. Big risk and reward, necessary to align goals with ours.
+
+
+
+
+Suggested reading
+What is life - Margulis, Sagan
+What is life - Schrodinger 
+http://science.jrank.org/pages/1387/Chemical-Evolution.html 
+Is the creation of artificial life morally significant?
+Artificial Life - Mark Bedau
+Alife post - Game of life by J. Conway and Tierra by T. Ray
+A new definition of artificial life Fantastic read.. 
+Thermodynamic dissipation theory for the origin of life
+https://www.quantamagazine.org/first-support-for-a-physics-theory-of-life-20170726/
+England sees life, and its extraordinary confluence of form and function, as the ultimate outcome of dissipation-driven adaptation and self-replication.
+
+
+https://www.scientificamerican.com/article/life-rsquo-s-first-molecule-was-protein-not-rna-new-model-suggests/
+
+
+
+
+
+
+We know that these organisms evolved within an environment directly influenced by each other and themselves creating an interconnect ecosystem.
+
+
+https://arxiv.org/abs/1804.01144

@@ -1,0 +1,188 @@
+// @uypo-kind: dictionary
+// Reduced & combined from Uypocode_Northern_Kentucky_Forest_Dictionary_v0_1.md + Uypocode_Plant_Communication_Dictionary_v0_1.md
+Dictionary Forest_Ecology {
+    "Layered forest species interaction networks and causal plant signaling channels with attenuation and defense priming."
+    Version = "1.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [
+        Organism, Ecological_Link, Signal_Channel, Plant_Signal,
+        Forest_Site, Default_Forest
+    ]
+
+    Boundary {
+        Models = "Discrete forest guilds, trophic/borer/canopy/decomposition interactions, causal plant signaling channels, attenuation, and induced defense priming"
+        Does_Not_Grant = ["Plant_Sentience_Claim", "Biochemical_Simulation", "Real_Time_Weather_IO", "Unbounded_Population_Explosion"]
+    }
+
+    Structure Organism : Extensible {
+        Org_ID: Text
+        Species: Text
+        Guild: Text = "Tree"
+        Layer: Text = "Canopy"
+        Health: Number = 1.0
+        Biomass: Number = 10.0
+        Primed_Defenses: List<Text> = []
+    }
+
+    Structure Ecological_Link : Read_Only {
+        Link_ID: Text
+        Kind: Text
+        Source_ID: Text
+        Target_ID: Text
+        Intensity: Number = 0.5
+    }
+
+    Structure Signal_Channel : Read_Only {
+        Channel_ID: Text
+        Medium: Text
+        From_ID: Text
+        To_ID: Text
+        Attenuation: Number = 0.25
+        Threshold: Number = 0.2
+    }
+
+    Structure Plant_Signal : Read_Only {
+        Signal_ID: Text
+        Origin_ID: Text
+        Medium: Text
+        Payload: Text
+        Strength: Number
+    }
+
+    Structure Forest_Site : Extensible {
+        Name: Text = "Northern_KY_Forest"
+        Canopy_Openness: Number = 0.2
+        Soil_Detritus: Number = 50.0
+        Organisms: List<Organism> = []
+        Links: List<Ecological_Link> = []
+        Channels: List<Signal_Channel> = []
+        Signal_Log: List<Record> = []
+    }
+
+    Function Clamp_Unit(Val: Number) -> Number : Pure {
+        Max(0.0, Min(1.0, Val))
+    }
+
+    Function Default_Forest(Name: Text = "Northern_KY_Forest", Canopy_Openness: Number = 0.2) -> Forest_Site : Pure {
+        Must Name.Trim() != "" Else "Missing_Forest_Name"
+        Must Type_Of(Canopy_Openness) == "Number" and Canopy_Openness >= 0.0 and Canopy_Openness <= 1.0 Else "Invalid_Canopy_Openness"
+        Forest_Site.New(Name = Name.Trim(), Canopy_Openness = Canopy_Openness)
+    }
+
+    Function Find_Org(Site: Forest_Site, Org_ID: Text) -> Organism? : Pure {
+        Site.Organisms.Find(O => O.Org_ID == Org_ID)
+    }
+
+    Relation Forest_Site.Add_Organism(Org_ID: Text, Species: Text, Guild: Text = "Tree",
+        Layer: Text = "Canopy", Biomass: Number = 10.0) -> Organism : Write {
+        Clean_ID := Org_ID.Trim()
+        Must Clean_ID != "" and Species.Trim() != "" Else "Incomplete_Organism"
+        Must Find_Org(Self, Clean_ID) == Null Else "Duplicate_Organism_ID"
+        Must Type_Of(Biomass) == "Number" and Biomass >= 0 Else "Invalid_Biomass"
+        O := Organism.New(
+            Org_ID = Clean_ID,
+            Species = Species.Trim(),
+            Guild = Guild.Trim(),
+            Layer = Layer.Trim(),
+            Health = 1.0,
+            Biomass = Biomass,
+            Primed_Defenses = []
+        )
+        Self.Organisms = Self.Organisms.Append(O)
+        O
+    }
+
+    Relation Forest_Site.Add_Interaction(Link_ID: Text, Kind: Text, Source_ID: Text,
+        Target_ID: Text, Intensity: Number = 0.5) -> Ecological_Link : Write {
+        Clean_ID := Link_ID.Trim()
+        Clean_Kind := Kind.Trim()
+        Must Clean_ID != "" Else "Missing_Link_ID"
+        Must not Self.Links.Any(L => L.Link_ID == Clean_ID) Else "Duplicate_Link_ID"
+        Must ["Borer", "Browsing", "Mutualism", "Competition", "Decomposition", "Mast"].Contains(Clean_Kind) Else "Invalid_Interaction_Kind"
+        Must Find_Org(Self, Source_ID.Trim()) != Null and Find_Org(Self, Target_ID.Trim()) != Null Else "Unknown_Organism"
+        Must Type_Of(Intensity) == "Number" and Intensity > 0 and Intensity <= 1.0 Else "Invalid_Intensity"
+        Link := Ecological_Link.New(Link_ID = Clean_ID, Kind = Clean_Kind, Source_ID = Source_ID.Trim(), Target_ID = Target_ID.Trim(), Intensity = Intensity)
+        Self.Links = Self.Links.Append(Link)
+        Link
+    }
+
+    Relation Forest_Site.Apply_Borer_Damage(Target_ID: Text, Severity: Number) -> Record : Write {
+        Org := Find_Org(Self, Target_ID.Trim())
+        Must Org != Null Else "Unknown_Organism"
+        Must Type_Of(Severity) == "Number" and Severity > 0 and Severity <= 1.0 Else "Invalid_Severity"
+        // Primed defenses halve incoming damage.
+        Factor := If Org.Primed_Defenses.Contains("herbivory_alert") { 0.5 } Else { 1.0 }
+        Actual := Severity * Factor
+        Org.Health = Clamp_Unit(Org.Health - Actual)
+        Dead_Mass := Org.Biomass * Actual * 0.25
+        Org.Biomass = Max(0.0, Org.Biomass - Dead_Mass)
+        Self.Soil_Detritus = Self.Soil_Detritus + Dead_Mass
+        If Org.Layer == "Canopy" and Org.Health < 0.3 {
+            Self.Canopy_Openness = Clamp_Unit(Self.Canopy_Openness + 0.15)
+        }
+        (Org_ID = Org.Org_ID, Damage = Actual, Health = Org.Health, Canopy_Openness = Self.Canopy_Openness)
+    }
+
+    Relation Forest_Site.Decompose_Matter(Amount: Number) -> Record : Write {
+        Must Type_Of(Amount) == "Number" and Amount > 0 Else "Invalid_Amount"
+        Processed := Min(Self.Soil_Detritus, Amount)
+        Self.Soil_Detritus = Self.Soil_Detritus - Processed
+        (Decomposed = Processed, Remaining_Detritus = Self.Soil_Detritus)
+    }
+
+    Relation Forest_Site.Add_Channel(Channel_ID: Text, Medium: Text, From_ID: Text, To_ID: Text,
+        Attenuation: Number = 0.25, Threshold: Number = 0.2) -> Signal_Channel : Write {
+        Clean_ID := Channel_ID.Trim()
+        Clean_Med := Medium.Trim()
+        Must Clean_ID != "" Else "Missing_Channel_ID"
+        Must not Self.Channels.Any(C => C.Channel_ID == Clean_ID) Else "Duplicate_Channel_ID"
+        Must ["Chemical", "Electrical", "Hydraulic", "Mycorrhizal", "Atmospheric"].Contains(Clean_Med) Else "Invalid_Medium"
+        Must Find_Org(Self, From_ID.Trim()) != Null and Find_Org(Self, To_ID.Trim()) != Null Else "Unknown_Organism"
+        Must From_ID.Trim() != To_ID.Trim() Else "Self_Channel_Forbidden"
+        Must Type_Of(Attenuation) == "Number" and Attenuation >= 0.0 and Attenuation < 1.0 Else "Invalid_Attenuation"
+        Must Type_Of(Threshold) == "Number" and Threshold > 0.0 and Threshold <= 1.0 Else "Invalid_Threshold"
+        Ch := Signal_Channel.New(
+            Channel_ID = Clean_ID,
+            Medium = Clean_Med,
+            From_ID = From_ID.Trim(),
+            To_ID = To_ID.Trim(),
+            Attenuation = Attenuation,
+            Threshold = Threshold
+        )
+        Self.Channels = Self.Channels.Append(Ch)
+        Ch
+    }
+
+    Relation Forest_Site.Propagate_Signal(Signal_ID: Text, Origin_ID: Text, Medium: Text,
+        Payload: Text, Strength: Number = 1.0) -> Record : Write {
+        Clean_Origin := Origin_ID.Trim()
+        Clean_Med := Medium.Trim()
+        Clean_Payload := Payload.Trim()
+        Must Signal_ID.Trim() != "" and Clean_Payload != "" Else "Incomplete_Signal"
+        Must Find_Org(Self, Clean_Origin) != Null Else "Unknown_Organism"
+        Must ["Chemical", "Electrical", "Hydraulic", "Mycorrhizal", "Atmospheric"].Contains(Clean_Med) Else "Invalid_Medium"
+        Must Type_Of(Strength) == "Number" and Strength > 0.0 and Strength <= 1.0 Else "Invalid_Strength"
+        Primed := []
+        Missed := []
+        Self.Channels.Each(Ch) {
+            If Ch.From_ID == Clean_Origin and Ch.Medium == Clean_Med {
+                Received := Strength * (1.0 - Ch.Attenuation)
+                If Received >= Ch.Threshold {
+                    Target := Find_Org(Self, Ch.To_ID)
+                    If Target != Null and not Target.Primed_Defenses.Contains(Clean_Payload) {
+                        Target.Primed_Defenses = Target.Primed_Defenses.Append(Clean_Payload)
+                    }
+                    Primed = Primed.Append((Target_ID = Ch.To_ID, Received = Received, Channel_ID = Ch.Channel_ID))
+                } Else {
+                    Missed = Missed.Append((Target_ID = Ch.To_ID, Received = Received, Threshold = Ch.Threshold))
+                }
+            }
+        }
+        Entry := (Signal_ID = Signal_ID.Trim(), Origin_ID = Clean_Origin, Medium = Clean_Med, Payload = Clean_Payload, Primed = Primed, Missed = Missed)
+        Self.Signal_Log = Self.Signal_Log.Append(Entry)
+        Entry
+    }
+}

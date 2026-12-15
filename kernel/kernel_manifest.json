@@ -1,4 +1,5 @@
 {
+  "id": "general",
   "kernel_version": "0.2.0",
   "protocol_version": "0.2.0",
   "language": "Uypocode",
@@ -9,6 +10,12 @@
   "dictionary_paths": [
     "dictionaries"
   ],
+  "catalog_paths": [
+    "catalog",
+    "../Dictionaries"
+  ],
+  "kernels_dir": "kernels",
+  "uypos_dir": "uypos",
   "workspace_dir": "workspace",
   "default_workspace": "workspace/default.db",
   "llm": {

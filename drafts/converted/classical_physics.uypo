@@ -1,0 +1,235 @@
+// @uypo-kind: dictionary
+// Reduced & combined from Uypocode_Classical_Physics_Dictionary_v0_1.md + Uypocode_Spatial_Simulation_Dictionary_v0_1.md
+Dictionary Classical_Physics {
+    "2D Newtonian kinematics, forces, momentum, kinetic energy, and spatial-hash grid proximity queries."
+    Version = "1.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [
+        Vec2, Body, Spatial_Cell, Spatial_Grid, Physics_World,
+        V2, Vec_Add, Vec_Sub, Vec_Scale, Vec_Dot, Vec_Mag_Sq,
+        Kinetic_Energy, Momentum, Default_Grid, Default_World
+    ]
+
+    Boundary {
+        Models = "Discrete-step 2D Newtonian mechanics, vector operations, energy/momentum summaries, and uniform spatial-hash broad-phase queries"
+        Does_Not_Grant = ["Relativistic_Correction", "Quantum_Mechanics", "Continuous_Collision_Solver", "Negative_Mass"]
+    }
+
+    Structure Vec2 : Read_Only {
+        X: Number = 0
+        Y: Number = 0
+    }
+
+    Structure Body : Extensible {
+        Body_ID: Text
+        Mass: Number = 1
+        Pos: Vec2
+        Vel: Vec2
+        Force: Vec2
+        Static: Boolean = False
+    }
+
+    Structure Spatial_Cell : Read_Only {
+        Key: Text
+        Body_IDs: List<Text> = []
+    }
+
+    Structure Spatial_Grid : Extensible {
+        Cell_Size: Number = 10
+        Cells: List<Spatial_Cell> = []
+    }
+
+    Structure Physics_World : Extensible {
+        Name: Text = "Physics_World"
+        Gravity: Vec2
+        Time: Number = 0
+        Bodies: List<Body> = []
+        Grid: Spatial_Grid
+    }
+
+    Function V2(X: Number = 0, Y: Number = 0) -> Vec2 : Pure {
+        Must Type_Of(X) == "Number" and Type_Of(Y) == "Number" Else "Invalid_Vector_Component"
+        Vec2.New(X = X, Y = Y)
+    }
+
+    Function Vec_Add(A: Vec2, B: Vec2) -> Vec2 : Pure {
+        Vec2.New(X = A.X + B.X, Y = A.Y + B.Y)
+    }
+
+    Function Vec_Sub(A: Vec2, B: Vec2) -> Vec2 : Pure {
+        Vec2.New(X = A.X - B.X, Y = A.Y - B.Y)
+    }
+
+    Function Vec_Scale(A: Vec2, K: Number) -> Vec2 : Pure {
+        Must Type_Of(K) == "Number" Else "Invalid_Scalar"
+        Vec2.New(X = A.X * K, Y = A.Y * K)
+    }
+
+    Function Vec_Dot(A: Vec2, B: Vec2) -> Number : Pure {
+        (A.X * B.X) + (A.Y * B.Y)
+    }
+
+    Function Vec_Mag_Sq(A: Vec2) -> Number : Pure {
+        (A.X * A.X) + (A.Y * A.Y)
+    }
+
+    Function Kinetic_Energy(B: Body) -> Number : Pure {
+        Must B.Is(Body) Else "Invalid_Body"
+        0.5 * B.Mass * Vec_Mag_Sq(B.Vel)
+    }
+
+    Function Momentum(B: Body) -> Vec2 : Pure {
+        Must B.Is(Body) Else "Invalid_Body"
+        Vec_Scale(B.Vel, B.Mass)
+    }
+
+    Function Cell_Coord(Val: Number, Cell_Size: Number) -> Number : Pure {
+        (Val / Cell_Size).Floor()
+    }
+
+    Function Cell_Key(CX: Number, CY: Number) -> Text : Pure {
+        CX.To_Text() + ":" + CY.To_Text()
+    }
+
+    Function Default_Grid(Cell_Size: Number = 10) -> Spatial_Grid : Pure {
+        Must Type_Of(Cell_Size) == "Number" and Cell_Size > 0 Else "Invalid_Cell_Size"
+        Spatial_Grid.New(Cell_Size = Cell_Size, Cells = [])
+    }
+
+    Function Default_World(Name: Text = "Physics_World", Gravity_Y: Number = 0, Cell_Size: Number = 10) -> Physics_World : Pure {
+        Must Name.Trim() != "" Else "Missing_World_Name"
+        Physics_World.New(
+            Name = Name.Trim(),
+            Gravity = V2(0, Gravity_Y),
+            Time = 0,
+            Bodies = [],
+            Grid = Default_Grid(Cell_Size)
+        )
+    }
+
+    Relation Spatial_Grid.Grid_Reset() -> Spatial_Grid : Write {
+        Self.Cells = []
+        Self
+    }
+
+    Relation Spatial_Grid.Grid_Insert(Body_ID: Text, Pos: Vec2) -> Text : Write {
+        Clean := Body_ID.Trim()
+        Must Clean != "" Else "Missing_Body_ID"
+        CX := Cell_Coord(Pos.X, Self.Cell_Size)
+        CY := Cell_Coord(Pos.Y, Self.Cell_Size)
+        Key := Cell_Key(CX, CY)
+        Found := False
+        Next := []
+        Self.Cells.Each(Cell) {
+            If Cell.Key == Key {
+                Found = True
+                IDs := If Cell.Body_IDs.Contains(Clean) { Cell.Body_IDs } Else { Cell.Body_IDs.Append(Clean) }
+                Next = Next.Append(Spatial_Cell.New(Key = Key, Body_IDs = IDs))
+            } Else {
+                Next = Next.Append(Cell)
+            }
+        }
+        If not Found {
+            Next = Next.Append(Spatial_Cell.New(Key = Key, Body_IDs = [Clean]))
+        }
+        Self.Cells = Next
+        Key
+    }
+
+    Relation Spatial_Grid.Grid_Nearby(Pos: Vec2, Radius_Cells: Number = 1) -> List<Text> : Read {
+        Must Type_Of(Radius_Cells) == "Number" and Radius_Cells >= 0 and Radius_Cells % 1 == 0 and Radius_Cells <= 4 Else "Invalid_Radius_Cells"
+        CX := Cell_Coord(Pos.X, Self.Cell_Size)
+        CY := Cell_Coord(Pos.Y, Self.Cell_Size)
+        Keys := []
+        DX := 0 - Radius_Cells
+        While DX <= Radius_Cells {
+            DY := 0 - Radius_Cells
+            While DY <= Radius_Cells {
+                Keys = Keys.Append(Cell_Key(CX + DX, CY + DY))
+                DY = DY + 1
+            }
+            DX = DX + 1
+        }
+        Found := []
+        Self.Cells.Each(Cell) {
+            If Keys.Contains(Cell.Key) {
+                Cell.Body_IDs.Each(ID) {
+                    If not Found.Contains(ID) { Found = Found.Append(ID) }
+                }
+            }
+        }
+        Found
+    }
+
+    Relation Physics_World.Rebuild_Grid() -> Spatial_Grid : Write {
+        Self.Grid.Grid_Reset()
+        Self.Bodies.Each(B) {
+            Self.Grid.Grid_Insert(B.Body_ID, B.Pos)
+        }
+        Self.Grid
+    }
+
+    Relation Physics_World.Add_Body(Body_ID: Text, Mass: Number, Pos: Vec2,
+        Vel: Vec2? = Null, Static: Boolean = False) -> Body : Write {
+        Clean := Body_ID.Trim()
+        Must Clean != "" Else "Missing_Body_ID"
+        Must not Self.Bodies.Any(B => B.Body_ID == Clean) Else "Duplicate_Body_ID"
+        Must Type_Of(Mass) == "Number" and Mass > 0 Else "Invalid_Mass"
+        Init_Vel := If Vel == Null { V2(0, 0) } Else { Vel }
+        B := Body.New(Body_ID = Clean, Mass = Mass, Pos = Pos, Vel = Init_Vel, Force = V2(0, 0), Static = Static)
+        Self.Bodies = Self.Bodies.Append(B)
+        Self.Grid.Grid_Insert(Clean, Pos)
+        B
+    }
+
+    Relation Physics_World.Apply_Force(Body_ID: Text, Force_Vec: Vec2) -> Body : Write {
+        B := Self.Bodies.Find(Item => Item.Body_ID == Body_ID.Trim())
+        Must B != Null Else "Unknown_Body"
+        B.Force = Vec_Add(B.Force, Force_Vec)
+        B
+    }
+
+    Relation Physics_World.Step(Delta_T: Number) -> Record : Write {
+        Must Type_Of(Delta_T) == "Number" and Delta_T > 0 Else "Invalid_Time_Step"
+        Transaction {
+            Self.Bodies.Each(B) {
+                If not B.Static {
+                    Total_F := Vec_Add(B.Force, Vec_Scale(Self.Gravity, B.Mass))
+                    Accel := Vec_Scale(Total_F, 1 / B.Mass)
+                    B.Vel = Vec_Add(B.Vel, Vec_Scale(Accel, Delta_T))
+                    B.Pos = Vec_Add(B.Pos, Vec_Scale(B.Vel, Delta_T))
+                }
+                B.Force = V2(0, 0)
+            }
+            Self.Time = Self.Time + Delta_T
+            Self.Rebuild_Grid()
+            (Time = Self.Time, Bodies = Self.Bodies.Length(), Kinetic_Energy = Self.Total_Kinetic_Energy())
+        }
+    }
+
+    Relation Physics_World.Nearby_Bodies(Body_ID: Text, Radius_Cells: Number = 1) -> List<Text> : Read {
+        B := Self.Bodies.Find(Item => Item.Body_ID == Body_ID.Trim())
+        Must B != Null Else "Unknown_Body"
+        Self.Grid.Grid_Nearby(B.Pos, Radius_Cells).Filter(ID => ID != B.Body_ID)
+    }
+
+    Relation Physics_World.Total_Kinetic_Energy() -> Number : Read {
+        Sum := 0
+        Self.Bodies.Each(B) { Sum = Sum + Kinetic_Energy(B) }
+        Sum
+    }
+
+    Relation Physics_World.Total_Momentum() -> Vec2 : Read {
+        PX := 0
+        PY := 0
+        Self.Bodies.Each(B) {
+            P := Momentum(B)
+            PX = PX + P.X
+            PY = PY + P.Y
+        }
+        V2(PX, PY)
+    }
+}

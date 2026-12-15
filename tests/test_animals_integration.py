@@ -24,7 +24,7 @@ from uypocessor.web_player import (
     render_uypo_value,
 )
 
-ANIMALS_ROOT = Path(r"E:\Projects\Animals-feature-uypocode-farm")
+ANIMALS_ROOT = Path(__file__).resolve().parents[2] / "Programs" / "Animals-feature-uypocode-farm"
 ANIMALS_MANIFEST = ANIMALS_ROOT / "World_Manifest.json"
 
 

@@ -1,0 +1,114 @@
+// @uypo-kind: dictionary
+// Reduced from Uypocode_Song_Dictionary_v0_1.md
+Dictionary Song_Composition {
+    "Song architecture: typed sections, emotional arcs, genre fusion (blend/collide), rhyme schemes, and structural checks."
+    Version = "1.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [
+        Section_Block, Genre_Fusion, Song_Blueprint,
+        Default_Song, Fuse_Genres
+    ]
+
+    Boundary {
+        Models = "Song section layout, energy/valence emotional arcs, genre fusion ratios, rhyme scheme metadata, and structure validation"
+        Does_Not_Grant = ["Audio_Synthesis", "MIDI_IO", "Copyright_Clearance"]
+    }
+
+    Structure Section_Block : Read_Only {
+        Section_ID: Text
+        Kind: Text
+        Energy: Number = 0.5
+        Valence: Number = 0.0
+        Rhyme_Scheme: Text = "ABAB"
+        Lines: List<Text> = []
+    }
+
+    Structure Genre_Fusion : Read_Only {
+        Primary_Genre: Text
+        Secondary_Genre: Text
+        Mode: Text = "Blend"
+        Ratio: Number = 0.5
+        Tags: List<Text> = []
+    }
+
+    Structure Song_Blueprint : Extensible {
+        Title: Text
+        Tempo_BPM: Number = 110
+        Key_Signature: Text = "C_Major"
+        Fusion: Genre_Fusion? = Null
+        Sections: List<Section_Block> = []
+    }
+
+    Function Default_Song(Title: Text, Tempo_BPM: Number = 110, Key_Signature: Text = "C_Major") -> Song_Blueprint : Pure {
+        Must Title.Trim() != "" Else "Missing_Song_Title"
+        Must Type_Of(Tempo_BPM) == "Number" and Tempo_BPM >= 30 and Tempo_BPM <= 300 Else "Invalid_Tempo"
+        Must Key_Signature.Trim() != "" Else "Missing_Key_Signature"
+        Song_Blueprint.New(Title = Title.Trim(), Tempo_BPM = Tempo_BPM, Key_Signature = Key_Signature.Trim())
+    }
+
+    Function Fuse_Genres(Primary: Text, Secondary: Text, Mode: Text = "Blend",
+        Ratio: Number = 0.5, Tags: List<Text> = []) -> Genre_Fusion : Pure {
+        Clean_A := Primary.Trim()
+        Clean_B := Secondary.Trim()
+        Clean_Mode := Mode.Trim()
+        Must Clean_A != "" and Clean_B != "" Else "Incomplete_Genre_Fusion"
+        Must Clean_A.Lower() != Clean_B.Lower() Else "Same_Genre_Fusion"
+        Must ["Blend", "Collide"].Contains(Clean_Mode) Else "Invalid_Fusion_Mode"
+        Must Type_Of(Ratio) == "Number" and Ratio > 0.0 and Ratio < 1.0 Else "Invalid_Fusion_Ratio"
+        Genre_Fusion.New(Primary_Genre = Clean_A, Secondary_Genre = Clean_B, Mode = Clean_Mode, Ratio = Ratio, Tags = Tags)
+    }
+
+    Relation Song_Blueprint.Set_Fusion(Fusion: Genre_Fusion) -> Genre_Fusion : Write {
+        Must Fusion.Is(Genre_Fusion) Else "Invalid_Genre_Fusion"
+        Self.Fusion = Fusion
+        Fusion
+    }
+
+    Relation Song_Blueprint.Add_Section(Section_ID: Text, Kind: Text, Energy: Number = 0.5,
+        Valence: Number = 0.0, Rhyme_Scheme: Text = "ABAB", Lines: List<Text> = []) -> Section_Block : Write {
+        Clean_ID := Section_ID.Trim()
+        Clean_Kind := Kind.Trim()
+        Must Clean_ID != "" Else "Missing_Section_ID"
+        Must not Self.Sections.Any(S => S.Section_ID == Clean_ID) Else "Duplicate_Section_ID"
+        Must ["Intro", "Verse", "Pre_Chorus", "Chorus", "Bridge", "Solo", "Outro"].Contains(Clean_Kind) Else "Invalid_Section_Kind"
+        Must Type_Of(Energy) == "Number" and Energy >= 0.0 and Energy <= 1.0 Else "Energy_Out_Of_Range"
+        Must Type_Of(Valence) == "Number" and Valence >= -1.0 and Valence <= 1.0 Else "Valence_Out_Of_Range"
+        Block := Section_Block.New(
+            Section_ID = Clean_ID,
+            Kind = Clean_Kind,
+            Energy = Energy,
+            Valence = Valence,
+            Rhyme_Scheme = Rhyme_Scheme.Trim(),
+            Lines = Lines
+        )
+        Self.Sections = Self.Sections.Append(Block)
+        Block
+    }
+
+    Relation Song_Blueprint.Emotional_Arc() -> Record : Read {
+        Must not Self.Sections.Is_Empty() Else "Empty_Song"
+        Peak := Self.Sections.First()
+        Energies := []
+        Total_Lines := 0
+        Self.Sections.Each(S) {
+            Energies = Energies.Append(S.Energy)
+            Total_Lines = Total_Lines + S.Lines.Length()
+            If S.Energy > Peak.Energy { Peak = S }
+        }
+        Has_Chorus := Self.Sections.Any(S => S.Kind == "Chorus")
+        Has_Bridge := Self.Sections.Any(S => S.Kind == "Bridge")
+        (
+            Title = Self.Title,
+            Section_Count = Self.Sections.Length(),
+            Total_Lines = Total_Lines,
+            Peak_Section = Peak.Section_ID,
+            Peak_Energy = Peak.Energy,
+            Energy_Curve = Energies,
+            Has_Chorus = Has_Chorus,
+            Has_Bridge = Has_Bridge
+        )
+    }
+}

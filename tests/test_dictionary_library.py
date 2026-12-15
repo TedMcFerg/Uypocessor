@@ -18,12 +18,22 @@ MODULES = {
     "Computer_Basics": "1.0.0",
     "Host_Broker": "2.0.0",
     "Persistence_Bridge": "2.0.0",
+    "State_Machine": "1.0.0",
+    "Policy_Engine": "1.0.0",
     "Processor_Kernel": "0.1.0",
     "Test_Harness": "1.0.0",
     "Evidence_And_Inquiry": "1.0.0",
     "Entity_Epistemics": "0.1.0",
     "Systems": "0.1.0",
     "Recursion": "0.1.0",
+    "Time_And_Schedules": "1.0.0",
+    "Spatial_Graph": "1.0.0",
+    "Units_And_Quantities": "1.0.0",
+    "Transformation_And_Recipes": "1.0.0",
+    "Ledger_And_Exchange": "1.0.0",
+    "Social_Relations": "1.0.0",
+    "Goal_Deliberation": "1.0.0",
+    "Decision_Matrix": "1.0.0",
 }
 
 
@@ -87,6 +97,13 @@ class DictionaryLibrary(unittest.TestCase):
         self.assertTrue(receipt.ok, (receipt.stall, to_plain_data(report)))
         self.assertTrue(report.fields["All_Passed"])
         self.assertGreaterEqual(report.fields["Total_Cases"], 13)
+
+    def test_expanded_native_cases(self):
+        receipt = self.loader.run_file(ROOT / "tests/expanded_dictionary_cases.uypo")
+        report = self.loader.workspace.root_env.bindings.get("Report")
+        self.assertTrue(receipt.ok, (receipt.stall, to_plain_data(report)))
+        self.assertTrue(report.fields["All_Passed"])
+        self.assertGreaterEqual(report.fields["Total_Cases"], 10)
 
     def test_farm_haven(self):
         receipt = self.loader.run_file(ROOT / "examples/farm_haven_fence.uypo")

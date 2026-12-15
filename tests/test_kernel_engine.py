@@ -27,7 +27,7 @@ from uypocessor.llm_provider import (
     parse_provider_model,
 )
 
-ANIMALS_ROOT = Path(r"E:\Projects\Animals-feature-uypocode-farm")
+ANIMALS_ROOT = Path(__file__).resolve().parents[2] / "Programs" / "Animals-feature-uypocode-farm"
 ANIMALS_MANIFEST = ANIMALS_ROOT / "World_Manifest.json"
 
 

@@ -1,0 +1,39 @@
+{
+  "id": "inquiry",
+  "kernel_version": "0.2.0",
+  "protocol_version": "0.2.0",
+  "language": "Uypocode",
+  "supported_languages": ["6.1", "7.0"],
+  "name": "Research & Inquiry Kernel",
+  "description": "Structured evidence, epistemics, and memory kernel with expanded chunk digestion for auditing claims, notes, and source materials.",
+  "kernel_module": "kernel/runtime_kernel.uypo",
+  "dictionary_paths": ["dictionaries"],
+  "catalog_paths": ["catalog", "../Dictionaries"],
+  "kernels_dir": "kernels",
+  "uypos_dir": "uypos",
+  "workspace_dir": "workspace",
+  "default_workspace": "workspace/inquiry.db",
+  "llm": {
+    "provider": "ollama",
+    "model": "ornith-1.5:9b",
+    "context_window": 8192,
+    "max_output_tokens": 1024,
+    "timeout_seconds": 300,
+    "temperature": 0.1,
+    "confidence_threshold": 0.85
+  },
+  "pipeline": {
+    "mode": "research_inquiry",
+    "verify_narration_against_committed_state": true,
+    "revisit_open_notes_after_turn": true,
+    "defer_on_block_default": true,
+    "max_batch_proposals": 10,
+    "max_steps": 75000,
+    "max_chunk_passes": 10
+  },
+  "guardrails": [
+    "Preserve provenance on every claim, fact, and memory entry.",
+    "Distinguish observed/source evidence from inferred proposals.",
+    "Revisit open inquiry threads as new evidence arrives."
+  ]
+}

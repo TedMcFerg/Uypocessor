@@ -1,0 +1,39 @@
+{
+  "id": "builder",
+  "kernel_version": "0.2.0",
+  "protocol_version": "0.2.0",
+  "language": "Uypocode",
+  "supported_languages": ["6.1", "7.0"],
+  "name": "Dictionary & Add-on Builder Kernel",
+  "description": "v7 Open authoring kernel for consulting the Dictionary of Dictionaries, scaffolding new dictionaries/scripts, and validating candidate relations in isolation.",
+  "kernel_module": "kernel/runtime_kernel.uypo",
+  "dictionary_paths": ["dictionaries"],
+  "catalog_paths": ["catalog", "../Dictionaries"],
+  "kernels_dir": "kernels",
+  "uypos_dir": "uypos",
+  "workspace_dir": "workspace",
+  "default_workspace": "workspace/builder.db",
+  "llm": {
+    "provider": "ollama",
+    "model": "ornith-1.5:9b",
+    "context_window": 8192,
+    "max_output_tokens": 1024,
+    "timeout_seconds": 300,
+    "temperature": 0.15,
+    "confidence_threshold": 0.85
+  },
+  "pipeline": {
+    "mode": "builder_v7",
+    "verify_narration_against_committed_state": true,
+    "revisit_open_notes_after_turn": true,
+    "defer_on_block_default": true,
+    "max_batch_proposals": 8,
+    "max_steps": 50000,
+    "max_chunk_passes": 6
+  },
+  "guardrails": [
+    "Query Dictionary_of_Dictionaries before importing or inventing a new symbol.",
+    "Never install a generated relation or dictionary without isolated validation and review.",
+    "Every new dictionary must declare Version, Language, Exports, and explicit Boundary.Does_Not_Grant."
+  ]
+}

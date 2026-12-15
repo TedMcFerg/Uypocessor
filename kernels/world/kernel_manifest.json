@@ -1,0 +1,39 @@
+{
+  "id": "world",
+  "kernel_version": "0.2.0",
+  "protocol_version": "0.2.0",
+  "language": "Uypocode",
+  "supported_languages": ["6.0", "6.1", "7.0"],
+  "name": "Interactive World & Narrative Kernel",
+  "description": "Tuned for World_Manifest.json worlds, interactive RPGs, and live simulations with verified narration and persistent open-thread notes.",
+  "kernel_module": "kernel/runtime_kernel.uypo",
+  "dictionary_paths": ["dictionaries"],
+  "catalog_paths": ["catalog", "../Dictionaries"],
+  "kernels_dir": "kernels",
+  "uypos_dir": "uypos",
+  "workspace_dir": "workspace",
+  "default_workspace": "workspace/world.db",
+  "llm": {
+    "provider": "ollama",
+    "model": "ornith-1.5:9b",
+    "context_window": 4096,
+    "max_output_tokens": 768,
+    "timeout_seconds": 300,
+    "temperature": 0.25,
+    "confidence_threshold": 0.75
+  },
+  "pipeline": {
+    "mode": "world_narrator",
+    "verify_narration_against_committed_state": true,
+    "revisit_open_notes_after_turn": true,
+    "defer_on_block_default": false,
+    "max_batch_proposals": 12,
+    "max_steps": 50000,
+    "max_chunk_passes": 6
+  },
+  "guardrails": [
+    "Uypocode is ground truth: narrate only committed, blocked, or deferred world outcomes.",
+    "Respect CheckImprovise, ActionRule, and CheckBuild invariants without raw field overrides.",
+    "Track unresolved story threads and world facts in workspace notes across turns."
+  ]
+}

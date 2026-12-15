@@ -1,0 +1,294 @@
+// @uypo-kind: dictionary
+// Reduced & combined from uypocode_labyrinth_dictionary_v1_0.md + uypocode_labyrinth_dungeon_master_dictionary_v1_0.md
+Dictionary Labyrinth {
+    "Shifting room topology with exit-preservation guarantees, Layer-0 artifact provenance, diegetic portals, and curatorial DM matching."
+    Version = "1.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [
+        Material_Grammar, Room, Corridor, Artifact, Traveler,
+        Artwork_Piece, Viewer_Profile, Diegetic_Portal,
+        Labyrinth_State, Default_Grammar, Default_Labyrinth
+    ]
+
+    Boundary {
+        Models = "Shifting gallery topology, BFS threshold exit-preservation checks, Layer-0 artifact deposits, diegetic portals, and viewer-to-artwork curation"
+        Does_Not_Grant = ["Trapping_Traveler_Without_Exit", "Silent_Layer_0_Overwrite", "Forced_Viewer_Coercion", "Autonomous_Network_Portal"]
+    }
+
+    Structure Material_Grammar : Read_Only {
+        Palette: Text = "Limestone"
+        Lighting: Text = "Lantern"
+        Acoustic: Text = "Hushed"
+    }
+
+    Structure Room : Extensible {
+        Room_ID: Text
+        Title: Text
+        Is_Threshold: Boolean = False
+        Paused: Boolean = False
+        Grammar: Material_Grammar
+        Tags: List<Text> = []
+    }
+
+    Structure Corridor : Extensible {
+        Corridor_ID: Text
+        From_Room: Text
+        To_Room: Text
+        Open: Boolean = True
+        Bidirectional: Boolean = True
+        Label: Text = ""
+    }
+
+    Structure Artifact : Read_Only {
+        Artifact_ID: Text
+        Title: Text
+        Room_ID: Text
+        Depositor: Text
+        Provenance_Tier: Text = "Layer_0"
+    }
+
+    Structure Traveler : Extensible {
+        Traveler_ID: Text
+        Name: Text
+        Room_ID: Text
+        Active: Boolean = True
+    }
+
+    Structure Artwork_Piece : Read_Only {
+        Piece_ID: Text
+        Title: Text
+        Theme_Tags: List<Text> = []
+        Room_ID: Text
+    }
+
+    Structure Viewer_Profile : Extensible {
+        Viewer_ID: Text
+        Name: Text
+        Interest_Tags: List<Text> = []
+        Visited_Rooms: List<Text> = []
+    }
+
+    Structure Diegetic_Portal : Extensible {
+        Portal_ID: Text
+        Room_ID: Text
+        Target_Room: Text
+        Form: Text = "Framed_Archway"
+        Active: Boolean = True
+    }
+
+    Structure Labyrinth_State : Extensible {
+        Name: Text = "The_Labyrinth"
+        Threshold_ID: Text = "threshold"
+        Rooms: List<Room> = []
+        Corridors: List<Corridor> = []
+        Artifacts: List<Artifact> = []
+        Travelers: List<Traveler> = []
+        Artworks: List<Artwork_Piece> = []
+        Viewers: List<Viewer_Profile> = []
+        Portals: List<Diegetic_Portal> = []
+        Ledger: List<Record> = []
+    }
+
+    Function Default_Grammar(Palette: Text = "Limestone", Lighting: Text = "Lantern",
+        Acoustic: Text = "Hushed") -> Material_Grammar : Pure {
+        Material_Grammar.New(Palette = Palette.Trim(), Lighting = Lighting.Trim(), Acoustic = Acoustic.Trim())
+    }
+
+    Function Default_Labyrinth(Name: Text = "The_Labyrinth", Threshold_ID: Text = "threshold") -> Labyrinth_State : Pure {
+        Clean_Name := Name.Trim()
+        Clean_Thr := Threshold_ID.Trim()
+        Must Clean_Name != "" and Clean_Thr != "" Else "Incomplete_Labyrinth"
+        Entry_Room := Room.New(
+            Room_ID = Clean_Thr,
+            Title = "Threshold",
+            Is_Threshold = True,
+            Paused = False,
+            Grammar = Default_Grammar(),
+            Tags = ["exit", "threshold"]
+        )
+        Labyrinth_State.New(Name = Clean_Name, Threshold_ID = Clean_Thr, Rooms = [Entry_Room])
+    }
+
+    Function Find_Room(L: Labyrinth_State, Room_ID: Text) -> Room? : Pure {
+        L.Rooms.Find(R => R.Room_ID == Room_ID)
+    }
+
+    Function Find_Traveler(L: Labyrinth_State, Traveler_ID: Text) -> Traveler? : Pure {
+        L.Travelers.Find(T => T.Traveler_ID == Traveler_ID)
+    }
+
+    Function Open_Neighbors(L: Labyrinth_State, Room_ID: Text) -> List<Text> : Pure {
+        Out := []
+        L.Corridors.Each(C) {
+            If C.Open {
+                If C.From_Room == Room_ID and not Out.Contains(C.To_Room) {
+                    Out = Out.Append(C.To_Room)
+                } Else If C.Bidirectional and C.To_Room == Room_ID and not Out.Contains(C.From_Room) {
+                    Out = Out.Append(C.From_Room)
+                }
+            }
+        }
+        L.Portals.Each(P) {
+            If P.Active and P.Room_ID == Room_ID and not Out.Contains(P.Target_Room) {
+                Out = Out.Append(P.Target_Room)
+            }
+        }
+        Out
+    }
+
+    Relation Labyrinth_State.Has_Path_To_Threshold(Start_Room: Text) -> Boolean : Read {
+        Src := Start_Room.Trim()
+        Must Find_Room(Self, Src) != Null Else "Unknown_Room"
+        If Src == Self.Threshold_ID { Return True }
+        Visited := [Src]
+        Queue := [Src]
+        While not Queue.Is_Empty() {
+            Cur := Queue.First()
+            Queue = Queue.Slice(1)
+            Open_Neighbors(Self, Cur).Each(Next_ID) {
+                If Next_ID == Self.Threshold_ID { Return True }
+                If not Visited.Contains(Next_ID) {
+                    Visited = Visited.Append(Next_ID)
+                    Queue = Queue.Append(Next_ID)
+                }
+            }
+        }
+        False
+    }
+
+    Relation Labyrinth_State.Add_Room(Room_ID: Text, Title: Text, Tags: List<Text> = [],
+        Grammar: Material_Grammar? = Null) -> Room : Write {
+        Clean_ID := Room_ID.Trim()
+        Clean_Title := Title.Trim()
+        Must Clean_ID != "" and Clean_Title != "" Else "Incomplete_Room"
+        Must Find_Room(Self, Clean_ID) == Null Else "Duplicate_Room_ID"
+        G := If Grammar == Null { Default_Grammar() } Else { Grammar }
+        R := Room.New(Room_ID = Clean_ID, Title = Clean_Title, Is_Threshold = False, Paused = False, Grammar = G, Tags = Tags)
+        Self.Rooms = Self.Rooms.Append(R)
+        R
+    }
+
+    Relation Labyrinth_State.Connect_Rooms(Corridor_ID: Text, From_Room: Text, To_Room: Text,
+        Bidirectional: Boolean = True, Label: Text = "") -> Corridor : Write {
+        Clean_ID := Corridor_ID.Trim()
+        Src := From_Room.Trim()
+        Dst := To_Room.Trim()
+        Must Clean_ID != "" Else "Missing_Corridor_ID"
+        Must not Self.Corridors.Any(C => C.Corridor_ID == Clean_ID) Else "Duplicate_Corridor_ID"
+        Must Find_Room(Self, Src) != Null and Find_Room(Self, Dst) != Null Else "Unknown_Room"
+        Must Src != Dst Else "Self_Loop_Corridor"
+        Edge := Corridor.New(Corridor_ID = Clean_ID, From_Room = Src, To_Room = Dst, Open = True, Bidirectional = Bidirectional, Label = Label.Trim())
+        Self.Corridors = Self.Corridors.Append(Edge)
+        Edge
+    }
+
+    Relation Labyrinth_State.Set_Corridor_Open(Corridor_ID: Text, Is_Open: Boolean) -> Corridor : Write {
+        Edge := Self.Corridors.Find(C => C.Corridor_ID == Corridor_ID.Trim())
+        Must Edge != Null Else "Unknown_Corridor"
+        Transaction {
+            Edge.Open = Is_Open
+            If not Is_Open {
+                // Exit-preservation invariant: no active traveler may lose their path to the threshold.
+                Self.Travelers.Each(T) {
+                    If T.Active {
+                        Must Self.Has_Path_To_Threshold(T.Room_ID) Else "Exit_Path_Violation"
+                    }
+                }
+            }
+            Edge
+        }
+    }
+
+    Relation Labyrinth_State.Admit_Traveler(Traveler_ID: Text, Name: Text) -> Traveler : Write {
+        Clean_ID := Traveler_ID.Trim()
+        Clean_Name := Name.Trim()
+        Must Clean_ID != "" and Clean_Name != "" Else "Incomplete_Traveler"
+        Must Find_Traveler(Self, Clean_ID) == Null Else "Duplicate_Traveler"
+        T := Traveler.New(Traveler_ID = Clean_ID, Name = Clean_Name, Room_ID = Self.Threshold_ID, Active = True)
+        Self.Travelers = Self.Travelers.Append(T)
+        T
+    }
+
+    Relation Labyrinth_State.Move_Traveler(Traveler_ID: Text, Target_Room: Text) -> Traveler : Write {
+        T := Find_Traveler(Self, Traveler_ID.Trim())
+        Must T != Null and T.Active Else "Unknown_Active_Traveler"
+        Dst := Target_Room.Trim()
+        Must Find_Room(Self, Dst) != Null Else "Unknown_Room"
+        Must Open_Neighbors(Self, T.Room_ID).Contains(Dst) Else "No_Open_Passage"
+        T.Room_ID = Dst
+        T
+    }
+
+    Relation Labyrinth_State.Exit_Labyrinth(Traveler_ID: Text) -> Traveler : Write {
+        T := Find_Traveler(Self, Traveler_ID.Trim())
+        Must T != Null and T.Active Else "Unknown_Active_Traveler"
+        Must T.Room_ID == Self.Threshold_ID Else "Must_Reach_Threshold_To_Exit"
+        T.Active = False
+        T
+    }
+
+    Relation Labyrinth_State.Deposit_Layer_0(Artifact_ID: Text, Title: Text, Room_ID: Text, Depositor: Text) -> Artifact : Write {
+        Clean_ID := Artifact_ID.Trim()
+        Clean_Title := Title.Trim()
+        Clean_Room := Room_ID.Trim()
+        Clean_Dep := Depositor.Trim()
+        Must Clean_ID != "" and Clean_Title != "" and Clean_Dep != "" Else "Incomplete_Artifact"
+        Must not Self.Artifacts.Any(A => A.Artifact_ID == Clean_ID) Else "Duplicate_Artifact_ID"
+        Must Find_Room(Self, Clean_Room) != Null Else "Unknown_Room"
+        Art := Artifact.New(Artifact_ID = Clean_ID, Title = Clean_Title, Room_ID = Clean_Room, Depositor = Clean_Dep, Provenance_Tier = "Layer_0")
+        Self.Artifacts = Self.Artifacts.Append(Art)
+        Self.Ledger = Self.Ledger.Append((Event = "Layer_0_Deposit", Artifact_ID = Clean_ID, Room_ID = Clean_Room, Depositor = Clean_Dep))
+        Art
+    }
+
+    Relation Labyrinth_State.Register_Artwork(Piece_ID: Text, Title: Text, Room_ID: Text, Theme_Tags: List<Text> = []) -> Artwork_Piece : Write {
+        Clean_ID := Piece_ID.Trim()
+        Must Clean_ID != "" and Title.Trim() != "" Else "Incomplete_Artwork"
+        Must not Self.Artworks.Any(A => A.Piece_ID == Clean_ID) Else "Duplicate_Artwork_ID"
+        Must Find_Room(Self, Room_ID.Trim()) != Null Else "Unknown_Room"
+        Piece := Artwork_Piece.New(Piece_ID = Clean_ID, Title = Title.Trim(), Theme_Tags = Theme_Tags, Room_ID = Room_ID.Trim())
+        Self.Artworks = Self.Artworks.Append(Piece)
+        Piece
+    }
+
+    Relation Labyrinth_State.Register_Viewer(Viewer_ID: Text, Name: Text, Interest_Tags: List<Text> = []) -> Viewer_Profile : Write {
+        Clean_ID := Viewer_ID.Trim()
+        Must Clean_ID != "" and Name.Trim() != "" Else "Incomplete_Viewer"
+        Must not Self.Viewers.Any(V => V.Viewer_ID == Clean_ID) Else "Duplicate_Viewer_ID"
+        V := Viewer_Profile.New(Viewer_ID = Clean_ID, Name = Name.Trim(), Interest_Tags = Interest_Tags, Visited_Rooms = [Self.Threshold_ID])
+        Self.Viewers = Self.Viewers.Append(V)
+        V
+    }
+
+    Relation Labyrinth_State.Embed_Portal(Portal_ID: Text, Room_ID: Text, Target_Room: Text, Form: Text = "Framed_Archway") -> Diegetic_Portal : Write {
+        Clean_ID := Portal_ID.Trim()
+        Src := Room_ID.Trim()
+        Dst := Target_Room.Trim()
+        Must Clean_ID != "" Else "Missing_Portal_ID"
+        Must not Self.Portals.Any(P => P.Portal_ID == Clean_ID) Else "Duplicate_Portal_ID"
+        Must Find_Room(Self, Src) != Null and Find_Room(Self, Dst) != Null Else "Unknown_Room"
+        Must Src != Dst Else "Self_Portal_Forbidden"
+        Portal := Diegetic_Portal.New(Portal_ID = Clean_ID, Room_ID = Src, Target_Room = Dst, Form = Form.Trim(), Active = True)
+        Self.Portals = Self.Portals.Append(Portal)
+        Portal
+    }
+
+    Relation Labyrinth_State.Match_Viewer_To_Artwork(Viewer_ID: Text) -> Record : Read {
+        V := Self.Viewers.Find(Item => Item.Viewer_ID == Viewer_ID.Trim())
+        Must V != Null Else "Unknown_Viewer"
+        Best := Null
+        Best_Overlap := -1
+        Self.Artworks.Each(Piece) {
+            Overlap := Piece.Theme_Tags.Filter(Tag => V.Interest_Tags.Contains(Tag)).Length()
+            If Overlap > Best_Overlap {
+                Best = Piece
+                Best_Overlap = Overlap
+            }
+        }
+        Must Best != Null Else "No_Artworks_Registered"
+        (Viewer_ID = V.Viewer_ID, Piece_ID = Best.Piece_ID, Title = Best.Title, Room_ID = Best.Room_ID, Overlap = Best_Overlap)
+    }
+}

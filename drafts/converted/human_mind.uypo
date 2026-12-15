@@ -1,0 +1,161 @@
+// @uypo-kind: dictionary
+// Reduced & combined from Human_Dictionary_v0.1.md + Human_Mind_Dictionary_v1.0.md + Uypocode_Consciousness_Dictionary_v0_1.md
+Dictionary Human_Mind {
+    "Embodied physiological baseline, BDI mental states, threshold-gated awareness field, and narrative self model."
+    Version = "1.0.0"
+    Language = "6.1"
+    Mode = Strict
+    Depends = []
+    Requires = []
+    Exports = [
+        Physiological_State, Mental_State, Awareness_Field, Narrative_Self,
+        Human_Agent, Default_Human
+    ]
+
+    Boundary {
+        Models = "Homeostatic energy/stress state, typed beliefs/desires/intentions, threshold-gated focal vs peripheral awareness, and narrative self-roles"
+        Does_Not_Grant = ["Phenomenal_Qualia", "Biological_Interoception", "Clinical_Diagnosis", "Autonomous_Consciousness"]
+    }
+
+    Structure Physiological_State : Extensible {
+        Energy: Number = 0.85
+        Fatigue: Number = 0.15
+        Stress: Number = 0.15
+        Homeostasis: Text = "Balanced"
+    }
+
+    Structure Mental_State : Extensible {
+        State_ID: Text
+        Kind: Text
+        Content: Text
+        Salience: Number = 0.5
+        Certainty: Number = 0.7
+    }
+
+    Structure Awareness_Field : Extensible {
+        Threshold: Number = 0.45
+        Capacity: Number = 4
+        Mode_State: Text = "Focused"
+        Focal_IDs: List<Text> = []
+        Peripheral_IDs: List<Text> = []
+    }
+
+    Structure Narrative_Self : Extensible {
+        Core_Values: List<Text> = []
+        Roles: List<Text> = []
+        Active_Themes: List<Text> = []
+    }
+
+    Structure Human_Agent : Extensible {
+        Agent_ID: Text
+        Name: Text
+        Body: Physiological_State
+        Awareness: Awareness_Field
+        Self_Model: Narrative_Self
+        States: List<Mental_State> = []
+    }
+
+    Function Clamp_Unit(Val: Number) -> Number : Pure {
+        Max(0.0, Min(1.0, Val))
+    }
+
+    Function Refresh_Homeostasis(Body: Physiological_State) -> Text : Pure {
+        If Body.Energy < 0.25 or Body.Fatigue > 0.8 { Return "Exhausted" }
+        If Body.Stress > 0.75 { Return "Overloaded" }
+        If Body.Stress > 0.5 or Body.Fatigue > 0.5 { Return "Strained" }
+        "Balanced"
+    }
+
+    Function Default_Human(Agent_ID: Text, Name: Text, Values: List<Text> = [], Roles: List<Text> = []) -> Human_Agent : Pure {
+        Clean_ID := Agent_ID.Trim()
+        Clean_Name := Name.Trim()
+        Must Clean_ID != "" and Clean_Name != "" Else "Incomplete_Human_Agent"
+        Human_Agent.New(
+            Agent_ID = Clean_ID,
+            Name = Clean_Name,
+            Body = Physiological_State.New(),
+            Awareness = Awareness_Field.New(),
+            Self_Model = Narrative_Self.New(Core_Values = Values, Roles = Roles, Active_Themes = []),
+            States = []
+        )
+    }
+
+    Relation Human_Agent.Apply_Exertion(Effort: Number, Stress_Delta: Number = 0.05) -> Physiological_State : Write {
+        Must Type_Of(Effort) == "Number" and Effort >= 0 and Effort <= 1.0 Else "Invalid_Effort"
+        Must Type_Of(Stress_Delta) == "Number" and Stress_Delta >= -1.0 and Stress_Delta <= 1.0 Else "Invalid_Stress_Delta"
+        Self.Body.Energy = Clamp_Unit(Self.Body.Energy - Effort)
+        Self.Body.Fatigue = Clamp_Unit(Self.Body.Fatigue + Effort * 0.8)
+        Self.Body.Stress = Clamp_Unit(Self.Body.Stress + Stress_Delta)
+        Self.Body.Homeostasis = Refresh_Homeostasis(Self.Body)
+        If Self.Body.Homeostasis == "Exhausted" {
+            Self.Awareness.Mode_State = "Fatigued"
+        }
+        Self.Body
+    }
+
+    Relation Human_Agent.Rest_Recover(Amount: Number) -> Physiological_State : Write {
+        Must Type_Of(Amount) == "Number" and Amount > 0 and Amount <= 1.0 Else "Invalid_Rest_Amount"
+        Self.Body.Energy = Clamp_Unit(Self.Body.Energy + Amount)
+        Self.Body.Fatigue = Clamp_Unit(Self.Body.Fatigue - Amount * 0.9)
+        Self.Body.Stress = Clamp_Unit(Self.Body.Stress - Amount * 0.5)
+        Self.Body.Homeostasis = Refresh_Homeostasis(Self.Body)
+        If Self.Body.Homeostasis == "Balanced" {
+            Self.Awareness.Mode_State = "Focused"
+        }
+        Self.Body
+    }
+
+    Relation Human_Agent.Register_Mental_State(State_ID: Text, Kind: Text, Content: Text,
+        Salience: Number = 0.5, Certainty: Number = 0.7) -> Mental_State : Write {
+        Clean_ID := State_ID.Trim()
+        Clean_Kind := Kind.Trim()
+        Clean_Content := Content.Trim()
+        Must Clean_ID != "" and Clean_Content != "" Else "Incomplete_Mental_State"
+        Must ["Belief", "Desire", "Intention", "Perception", "Memory_Trace"].Contains(Clean_Kind) Else "Invalid_Mental_State_Kind"
+        Must not Self.States.Any(S => S.State_ID == Clean_ID) Else "Duplicate_Mental_State_ID"
+        Must Type_Of(Salience) == "Number" and Salience >= 0.0 and Salience <= 1.0 Else "Salience_Out_Of_Range"
+        Must Type_Of(Certainty) == "Number" and Certainty >= 0.0 and Certainty <= 1.0 Else "Certainty_Out_Of_Range"
+        Item := Mental_State.New(
+            State_ID = Clean_ID,
+            Kind = Clean_Kind,
+            Content = Clean_Content,
+            Salience = Salience,
+            Certainty = Certainty
+        )
+        Self.States = Self.States.Append(Item)
+        Item
+    }
+
+    Relation Human_Agent.Attend_Field() -> Record : Write {
+        // Fatigue raises the effective awareness threshold so weak signals stay peripheral.
+        Effective_Threshold := Clamp_Unit(Self.Awareness.Threshold + (Self.Body.Fatigue * 0.2))
+        // Sort states by salience descending.
+        Ordered := []
+        Self.States.Each(Item) {
+            I := Ordered.Length()
+            While I > 0 {
+                If Ordered[I - 1].Salience >= Item.Salience { Break }
+                I = I - 1
+            }
+            Ordered = Ordered.Slice(0, I).Append(Item).Concat(Ordered.Slice(I))
+        }
+        Focal := []
+        Peripheral := []
+        Ordered.Each(Item) {
+            If Item.Salience >= Effective_Threshold and Focal.Length() < Self.Awareness.Capacity {
+                Focal = Focal.Append(Item.State_ID)
+            } Else {
+                Peripheral = Peripheral.Append(Item.State_ID)
+            }
+        }
+        Self.Awareness.Focal_IDs = Focal
+        Self.Awareness.Peripheral_IDs = Peripheral
+        (
+            Mode_State = Self.Awareness.Mode_State,
+            Effective_Threshold = Effective_Threshold,
+            Focal = Focal,
+            Peripheral = Peripheral,
+            Homeostasis = Self.Body.Homeostasis
+        )
+    }
+}
