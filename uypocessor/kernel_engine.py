@@ -18,10 +18,24 @@ from tempfile import TemporaryDirectory
 from typing import Any, Callable, Sequence
 import uuid
 
+from .adapters import (
+    ApplicationAdapter,
+    WORLD_INTERFACE_DICTIONARY_RANK,
+    build_world_proposal_expr,
+    compact_world_core,
+    compact_world_object,
+    resolve_adapter_for_session,
+)
 from .animals_adapter import (
     CompatEvaluator,
     REQUIRED_VIEW_FIELDS,
     _extract_build_candidate,
+)
+from .app_manifest import (
+    AppManifest,
+    SUPPORTED_CAPABILITIES,
+    find_manifest_in_dir,
+    load_app_manifest,
 )
 from .evaluator import (
     FunctionDef,
@@ -42,6 +56,7 @@ from .llm_provider import (
     create_provider,
     strip_code_fence,
 )
+from .paths import ENV_DICT_PATHS, resolve_home_dir, split_env_paths
 from .uypo_loader import UypoLoader
 from .uypo_parser import (
     DictionaryDecl,
@@ -57,18 +72,6 @@ DEFAULT_CONTEXT_WINDOW = 4096
 DEFAULT_MAX_CHUNK_PASSES = 6
 CHARS_PER_TOKEN_ESTIMATE = 3.0
 DEFAULT_HOME_DIR = Path(__file__).resolve().parents[1]
-SUPPORTED_CAPABILITIES = frozenset({
-    "stateful_workspace",
-    "instance_references",
-    "relations",
-    "records",
-    "lists",
-    "persistent_workspace",
-    "semantic_generation",
-    "productive_stalls",
-    "adventure_context",
-    "workspace_notes",
-})
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -159,6 +162,11 @@ class KernelHome:
     narrate_prompt: str
     revisit_notes_prompt: str
     digest_chunk_prompt: str = ""
+    kernel_id: str = "general"
+    kernel_name: str = "Uypocessor General Kernel"
+    catalog_paths: tuple[str, ...] = ("catalog", "../Dictionaries")
+    kernels_dir: Path | None = None
+    uypos_dir: Path | None = None
     default_provider: str = "ollama"
     default_model: str | None = DEFAULT_OLLAMA_MODEL
     context_window: int = DEFAULT_CONTEXT_WINDOW
@@ -175,17 +183,22 @@ class KernelHome:
     guardrails: tuple[str, ...] = ()
 
 
-def _read_prompt(base: Path, rel: str | None, fallback: str) -> str:
+def _read_prompt(bases: Sequence[Path], rel: str | None, fallback: str) -> str:
     if rel:
-        candidate = (base / rel).resolve()
-        if candidate.is_file():
-            return candidate.read_text(encoding="utf-8-sig").strip()
+        for base in bases:
+            candidate = (base / rel).resolve()
+            if candidate.is_file():
+                return candidate.read_text(encoding="utf-8-sig").strip()
     return fallback
 
 
-def load_kernel_home(home_dir: str | Path | None = None) -> KernelHome:
-    """Discover and load a Uypocessor home folder (``kernel/``, ``dictionaries/``, ``workspace/``)."""
-    raw = Path(home_dir).resolve() if home_dir is not None else DEFAULT_HOME_DIR
+def load_kernel_home(
+    home_dir: str | Path | None = None,
+    *,
+    kernel_name: str | None = None,
+) -> KernelHome:
+    """Discover and load a Uypocessor home folder (``kernel/``, ``kernels/``, ``dictionaries/``, ``uypos/``, ``workspace/``)."""
+    raw = resolve_home_dir(home_dir)
     if not raw.is_dir():
         raise ValueError(f"Kernel home folder does not exist: {raw}")
 
@@ -206,19 +219,42 @@ def load_kernel_home(home_dir: str | Path | None = None) -> KernelHome:
         kernel_dir = builtin_kernel if (builtin_kernel / "kernel_manifest.json").is_file() else raw
         manifest_path = kernel_dir / "kernel_manifest.json"
 
-    manifest: dict[str, Any] = {}
+    base_manifest: dict[str, Any] = {}
     if manifest_path.is_file():
         try:
             parsed = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
             if isinstance(parsed, dict):
-                manifest = parsed
+                base_manifest = parsed
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"Invalid kernel manifest {manifest_path}: {exc}") from exc
+
+    selected_manifest_path = manifest_path
+    selected_kernel_dir = kernel_dir
+    manifest: dict[str, Any] = dict(base_manifest)
+
+    if kernel_name is not None and str(kernel_name).strip():
+        from .registry import resolve_kernel_manifest
+        selected_manifest_path = resolve_kernel_manifest(root, str(kernel_name).strip())
+        selected_kernel_dir = selected_manifest_path.parent
+        try:
+            override = json.loads(selected_manifest_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(override, dict):
+                raise ValueError(f"Invalid kernel manifest {selected_manifest_path}")
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid kernel manifest {selected_manifest_path}: {exc}") from exc
+        # Merge nested sections so custom kernels inherit defaults from base kernel/
+        merged = dict(base_manifest)
+        for key, val in override.items():
+            if isinstance(val, dict) and isinstance(merged.get(key), dict):
+                merged[key] = {**merged[key], **val}
+            else:
+                merged[key] = val
+        manifest = merged
 
     kernel_mod_rel = manifest.get("kernel_module")
     kernel_module_path: Path | None = None
     if isinstance(kernel_mod_rel, str) and kernel_mod_rel.strip():
-        for base in (root, kernel_dir.parent, kernel_dir):
+        for base in (selected_kernel_dir, root, kernel_dir.parent, kernel_dir, DEFAULT_HOME_DIR):
             cand = (base / kernel_mod_rel).resolve()
             if cand.is_file():
                 kernel_module_path = cand
@@ -226,6 +262,11 @@ def load_kernel_home(home_dir: str | Path | None = None) -> KernelHome:
 
     dict_paths: list[Path] = []
     seen_paths: set[Path] = set()
+    for env_dir in split_env_paths(ENV_DICT_PATHS):
+        cand = env_dir.resolve()
+        if cand.is_dir() and cand not in seen_paths:
+            dict_paths.append(cand)
+            seen_paths.add(cand)
     for rel in manifest.get("dictionary_paths") or ["dictionaries"]:
         cand = (root / rel).resolve()
         if cand.is_dir() and cand not in seen_paths:
@@ -239,28 +280,37 @@ def load_kernel_home(home_dir: str | Path | None = None) -> KernelHome:
     workspace_dir = (root / str(manifest.get("workspace_dir") or "workspace")).resolve()
     default_ws_rel = str(manifest.get("default_workspace") or "workspace/default.db")
     default_workspace = (root / default_ws_rel).resolve()
+    kernels_dir = (root / str(manifest.get("kernels_dir") or "kernels")).resolve()
+    uypos_dir = (root / str(manifest.get("uypos_dir") or "uypos")).resolve()
+    raw_catalog_paths = manifest.get("catalog_paths")
+    catalog_paths = (
+        tuple(str(p) for p in raw_catalog_paths if str(p).strip())
+        if isinstance(raw_catalog_paths, list)
+        else ("catalog", "../Dictionaries")
+    )
 
     llm_cfg = manifest.get("llm") if isinstance(manifest.get("llm"), dict) else {}
     pipe_cfg = manifest.get("pipeline") if isinstance(manifest.get("pipeline"), dict) else {}
     prompts_cfg = manifest.get("prompts") if isinstance(manifest.get("prompts"), dict) else {}
+    prompt_bases = (selected_kernel_dir, kernel_dir, DEFAULT_HOME_DIR / "kernel")
 
     adjudicate_prompt = _read_prompt(
-        kernel_dir,
+        prompt_bases,
         prompts_cfg.get("adjudicate"),
         "Map player inputs to Uypocode proposals JSON: {proposals, note_updates, perspective}.",
     )
     narrate_prompt = _read_prompt(
-        kernel_dir,
+        prompt_bases,
         prompts_cfg.get("narrate"),
         "Narrate ONLY actual committed Uypocode outcomes as JSON: {narration, perspective, feedback}.",
     )
     revisit_prompt = _read_prompt(
-        kernel_dir,
+        prompt_bases,
         prompts_cfg.get("revisit_notes"),
         "Review OpenNotes against current workspace state and return JSON: {updates}.",
     )
     digest_prompt = _read_prompt(
-        kernel_dir,
+        prompt_bases,
         prompts_cfg.get("digest_chunk"),
         "Extract ONLY relevant facts or signatures from this workspace chunk as JSON: {relevant, facts}.",
     )
@@ -277,10 +327,12 @@ def load_kernel_home(home_dir: str | Path | None = None) -> KernelHome:
     )
     context_window = max(1024, int(llm_cfg.get("context_window") or DEFAULT_CONTEXT_WINDOW))
     max_output_tokens = max(128, int(llm_cfg.get("max_output_tokens") or DEFAULT_MAX_OUTPUT_TOKENS))
+    resolved_kernel_id = str(manifest.get("id") or (kernel_name or "general")).strip()
+    resolved_kernel_name = str(manifest.get("name") or resolved_kernel_id).strip()
 
     return KernelHome(
         root=root,
-        kernel_dir=kernel_dir,
+        kernel_dir=selected_kernel_dir,
         manifest=manifest,
         kernel_module_path=kernel_module_path,
         dictionary_paths=tuple(dict_paths),
@@ -290,6 +342,11 @@ def load_kernel_home(home_dir: str | Path | None = None) -> KernelHome:
         narrate_prompt=narrate_prompt,
         revisit_notes_prompt=revisit_prompt,
         digest_chunk_prompt=digest_prompt,
+        kernel_id=resolved_kernel_id,
+        kernel_name=resolved_kernel_name,
+        catalog_paths=catalog_paths,
+        kernels_dir=kernels_dir,
+        uypos_dir=uypos_dir,
         default_provider=default_provider,
         default_model=default_model,
         context_window=context_window,
@@ -309,7 +366,7 @@ def load_kernel_home(home_dir: str | Path | None = None) -> KernelHome:
 
 @dataclass(frozen=True)
 class ProgramBundle:
-    """Resolved target program (manifest world, folder bundle, or standalone .uypo script)."""
+    """Resolved target program (app/world manifest, folder bundle, or standalone .uypo script)."""
 
     kind: str  # "manifest", "folder", "script", "blank"
     source_path: Path | None
@@ -317,66 +374,24 @@ class ProgramBundle:
     extra_dict_paths: tuple[Path, ...] = ()
     entry_function: str | None = None
     manifest: dict[str, Any] | None = None
+    app_manifest: AppManifest | None = None
 
 
 def _resolve_manifest_file(manifest_path: Path, *, override_entry: Path | None = None) -> ProgramBundle:
-    root = manifest_path.resolve().parent
-    try:
-        spec = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Invalid world manifest {manifest_path}: {exc}") from exc
-
-    if not isinstance(spec, dict) or spec.get("manifest_version") != 1:
-        raise ValueError("Expected world manifest version 1.")
-    if spec.get("language") != "Uypocode" or spec.get("language_version") not in ("6.0", "6.1", "7.0"):
-        raise ValueError("Unsupported manifest language or version.")
-    entry_fn = spec.get("entry_function")
-    if entry_fn is not None and (not isinstance(entry_fn, str) or not _IDENT_RE.match(entry_fn)):
-        raise ValueError(f"Invalid manifest entry_function: {entry_fn!r}")
-
-    capabilities = spec.get("capabilities")
-    required = capabilities.get("required") if isinstance(capabilities, dict) else []
-    if not isinstance(required, list) or not all(isinstance(x, str) for x in required):
-        raise ValueError("Expected a list of required capabilities.")
-    missing = set(required) - SUPPORTED_CAPABILITIES
-    if missing:
-        raise ValueError("Unsupported capabilities: " + ", ".join(sorted(missing)))
-
-    def resolve_rel(name: Any) -> Path:
-        if not isinstance(name, str) or Path(name).is_absolute():
-            raise ValueError("Expected a relative Uypocode path.")
-        path = (root / name).resolve()
-        if not path.is_relative_to(root) or path.suffix != ".uypo" or not path.is_file():
-            raise ValueError(f"Invalid or missing Uypocode file in manifest: {name}")
-        return path
-
-    dependencies = spec.get("dependencies")
-    if not isinstance(dependencies, list):
-        raise ValueError("Expected an ordered list of dependencies.")
-    files = [resolve_rel(dep) for dep in dependencies]
-    if override_entry is not None:
-        entry = override_entry.resolve()
-        if entry.suffix != ".uypo" or not entry.is_file():
-            raise ValueError(f"Invalid or missing Uypocode file: {override_entry}")
-        files.append(entry)
-    else:
-        files.append(resolve_rel(spec.get("entry")))
-    if len(set(files)) != len(files):
-        raise ValueError("Each program file must be loaded only once.")
-
-    extra_dicts = (root / "dictionaries",) if (root / "dictionaries").is_dir() else ()
+    app_manifest = load_app_manifest(manifest_path, override_entry=override_entry)
     return ProgramBundle(
         kind="manifest",
-        source_path=override_entry.resolve() if override_entry else manifest_path.resolve(),
-        files=tuple(files),
-        extra_dict_paths=extra_dicts,
-        entry_function=entry_fn,
-        manifest=spec,
+        source_path=override_entry.resolve() if override_entry else app_manifest.manifest_path,
+        files=app_manifest.ordered_files(),
+        extra_dict_paths=app_manifest.extra_dict_paths(),
+        entry_function=app_manifest.entry.init_function,
+        manifest=app_manifest.raw,
+        app_manifest=app_manifest,
     )
 
 
 def _discover_folder_dictionaries(dict_dir: Path, parser: UypoParser) -> list[Path]:
-    """Order ``dictionaries/*.uypo`` in dependency order when no World_Manifest.json exists."""
+    """Order ``dictionaries/*.uypo`` in dependency order when no manifest exists."""
     uypo_files = sorted(dict_dir.rglob("*.uypo"))
     if not uypo_files:
         return []
@@ -386,21 +401,10 @@ def _discover_folder_dictionaries(dict_dir: Path, parser: UypoParser) -> list[Pa
     # Use topological order for valid indexed modules, preserving canonical order for flat v6.0 files.
     ordered: list[Path] = []
     seen: set[Path] = set()
-    # First handle known flat v6.0 ordering if any files lack explicit Depends/Import
-    known_rank = {
-        "Physical_Dictionary": 10,
-        "Material_Dictionary": 20,
-        "Agent_Dictionary": 30,
-        "Character_Dictionary": 40,
-        "Narrative_Dictionary": 50,
-        "Action_Dictionary": 60,
-        "World_Interface": 70,
-        "Semantic_Interface": 80,
-    }
     if loader.index:
         descs = sorted(
             loader.index.values(),
-            key=lambda d: (known_rank.get(d.name, 100), d.name),
+            key=lambda d: (WORLD_INTERFACE_DICTIONARY_RANK.get(d.name, 100), d.name),
         )
         from .uypo_loader import DependencyRef
         refs = [DependencyRef(d.name, d.version) for d in descs]
@@ -420,14 +424,14 @@ def _discover_folder_dictionaries(dict_dir: Path, parser: UypoParser) -> list[Pa
 
 
 def resolve_program_target(target: str | Path | None, *, parser: UypoParser | None = None) -> ProgramBundle:
-    """Resolve a World_Manifest.json, a folder bundle, or ANY standalone ``.uypo`` file."""
+    """Resolve an ``app_manifest.json``, ``World_Manifest.json``, folder bundle, or ANY standalone ``.uypo`` file."""
     if target is None:
         return ProgramBundle(kind="blank", source_path=None, files=())
 
     path = Path(target).resolve()
     if path.is_dir():
-        manifest = path / "World_Manifest.json"
-        if manifest.is_file():
+        manifest = find_manifest_in_dir(path)
+        if manifest is not None:
             return _resolve_manifest_file(manifest)
         # Folder without manifest: load dictionaries/ in dependency order + entry world/start file.
         p = parser or UypoParser()
@@ -448,8 +452,8 @@ def resolve_program_target(target: str | Path | None, *, parser: UypoParser | No
             elif len(candidates) > 1:
                 names = ", ".join(c.name for c in candidates)
                 raise ValueError(
-                    f"Folder {path} has no World_Manifest.json and multiple .uypo files ({names}). "
-                    "Pass a specific .uypo file path or add a World_Manifest.json."
+                    f"Folder {path} has no manifest and multiple .uypo files ({names}). "
+                    "Pass a specific .uypo file path or add an app_manifest.json."
                 )
         if entry is not None:
             files.append(entry.resolve())
@@ -470,14 +474,14 @@ def resolve_program_target(target: str | Path | None, *, parser: UypoParser | No
     if path.suffix.lower() != ".uypo":
         raise ValueError(f"Unsupported program file {path.name!r}. Expected a .uypo file, .json manifest, or folder.")
 
-    # Standalone .uypo inside a World_Manifest.json bundle (e.g. Animals/worlds/Farm_Haven.uypo)
+    # Standalone .uypo inside a manifest bundle (app_manifest.json or World_Manifest.json)
     for parent in (path.parent, path.parent.parent):
-        manifest = parent / "World_Manifest.json"
-        if manifest.is_file():
-            # Only bind to the manifest if this file isn't itself one of the manifest's dependencies.
+        manifest = find_manifest_in_dir(parent)
+        if manifest is not None:
+            # Only bind to the manifest if this file isn't itself one of the manifest's preloaded dependencies.
             try:
-                spec = json.loads(manifest.read_text(encoding="utf-8-sig"))
-                deps = {(parent / d).resolve() for d in (spec.get("dependencies") or []) if isinstance(d, str)}
+                loaded_m = load_app_manifest(manifest)
+                deps = set(loaded_m.dictionaries.preload)
                 if path not in deps:
                     return _resolve_manifest_file(manifest, override_entry=path)
             except (OSError, json.JSONDecodeError, ValueError):
@@ -546,6 +550,7 @@ class KernelSession:
         threshold: float | None = None,
         extra_dict_paths: Sequence[Path] = (),
         max_steps: int | None = None,
+        adapter_name: str | None = None,
     ):
         self.home = home or load_kernel_home()
         self.provider: LLMProvider = provider if provider is not None else NullProvider()
@@ -563,6 +568,10 @@ class KernelSession:
         self._session_ns = uuid.uuid4()
         self.revision = 0
         self._turn_counter = 0
+        self._recent_history: list[dict[str, str]] = []
+        self._llm_offline_fallback = False
+        self.app_manifest: AppManifest | None = None
+        self._adapter_name: str | None = adapter_name
 
         search_paths: list[Path] = []
         seen: set[Path] = set()
@@ -593,6 +602,7 @@ class KernelSession:
                 )"""
             )
             self._restore_saved_dict_paths()
+            self._restore_saved_manifest()
             self._reset()
             self._sync()
         except Exception:
@@ -611,6 +621,23 @@ class KernelSession:
     @property
     def workspace(self):
         return self.evaluator.workspace
+
+    @property
+    def adapter(self) -> ApplicationAdapter:
+        return resolve_adapter_for_session(self, self._adapter_name)
+
+    def _restore_saved_manifest(self) -> None:
+        row = self.db.execute(
+            "SELECT value FROM uypo_manifest_meta WHERE key = 'manifest_path'"
+        ).fetchone()
+        if row is None or not row["value"]:
+            return
+        try:
+            mp = Path(row["value"])
+            if mp.is_file():
+                self.app_manifest = load_app_manifest(mp)
+        except (OSError, ValueError):
+            pass
 
     def _restore_saved_dict_paths(self) -> None:
         row = self.db.execute(
@@ -758,11 +785,29 @@ class KernelSession:
     # Bootstrapping & Dynamic .uypo Loading
     # ------------------------------------------------------------------
 
+    def _verify_manifest_imports(self, manifest: AppManifest | None) -> None:
+        if manifest is None or not manifest.dictionaries.imports:
+            return
+        for pin in manifest.dictionaries.imports:
+            mod_name, sep, mod_ver = pin.partition("@")
+            if sep:
+                if (mod_name, mod_ver) not in self.loader.index:
+                    raise ValueError(
+                        f"Manifest requires dictionary '{pin}', which was not found in dictionary search paths."
+                    )
+            else:
+                if mod_name not in self.loader.by_name:
+                    raise ValueError(
+                        f"Manifest requires dictionary '{mod_name}', which was not found in dictionary search paths."
+                    )
+
     def bootstrap_fresh(self, target: str | Path | None = None) -> dict[str, Any]:
         """Initialize a fresh workspace with the kernel runtime + optional target program atomically."""
         bundle = resolve_program_target(target, parser=self.parser)
+        self.app_manifest = bundle.app_manifest
         if bundle.extra_dict_paths:
             self._add_dict_paths(bundle.extra_dict_paths)
+        self._verify_manifest_imports(bundle.app_manifest)
 
         entries: list[tuple[str, str]] = []
         loaded_dict_names: set[str] = set()
@@ -791,6 +836,7 @@ class KernelSession:
             "home_dir": str(self.home.root),
             "program_kind": bundle.kind,
             "program_path": str(bundle.source_path) if bundle.source_path else "",
+            "manifest_path": str(bundle.app_manifest.manifest_path) if bundle.app_manifest else "",
             "loaded_files": json.dumps([str(p) for p in bundle.files]),
         }
         if entries:
@@ -807,8 +853,11 @@ class KernelSession:
     def load_program(self, target: str | Path) -> dict[str, Any]:
         """Load any ``.uypo`` file, manifest, or folder into the active workspace atomically."""
         bundle = resolve_program_target(target, parser=self.parser)
+        if bundle.app_manifest is not None:
+            self.app_manifest = bundle.app_manifest
         if bundle.extra_dict_paths:
             self._add_dict_paths(bundle.extra_dict_paths)
+        self._verify_manifest_imports(bundle.app_manifest)
         self._sync()
         already_loaded = set(self.workspace.modules.keys())
         entries: list[tuple[str, str]] = []
@@ -823,20 +872,106 @@ class KernelSession:
         meta = {
             "program_kind": bundle.kind,
             "program_path": str(bundle.source_path) if bundle.source_path else "",
+            "manifest_path": str(bundle.app_manifest.manifest_path) if bundle.app_manifest else "",
         }
         if entries:
             self._commit_batch_sources(entries, meta=meta)
         return self.initialize()
 
     def initialize(self) -> dict[str, Any]:
-        """Call Initialize() if exported by the loaded world, else return a generic workspace view."""
+        """Run the active adapter's initialization hook and return the initial view."""
+        return self.adapter.initialize(self)
+
+    def query(self, source: str) -> dict[str, Any]:
+        """Fast read-only expression query against live workspace state (no journal write or full replay clone)."""
+        try:
+            plain = self._read_call(source)
+            return {
+                "ok": True,
+                "value": plain,
+                "revision": self.revision,
+            }
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "stall": {"reason": "Query_Error", "source": "KernelSession", "detail": str(exc)},
+                "revision": self.revision,
+            }
+
+    def eval_source(
+        self,
+        source: str,
+        *,
+        preview: bool = False,
+        guided: bool = False,
+    ) -> dict[str, Any]:
+        """Evaluate Uypocode source atomically (or read-only when ``preview=True``)."""
         self._sync()
-        if self.has_binding("Initialize"):
-            view = self._read_call("Initialize()")
-            if not isinstance(view, dict) or not REQUIRED_VIEW_FIELDS.issubset(view):
-                raise ValueError("The world did not return a complete initial view.")
-            return view
-        return self.view()
+        parsed = self.parser.parse(source, mode="Guided" if guided else "Strict")
+        if not parsed.ok or parsed.program is None:
+            stall = parsed.stall.to_uypo_dict() if parsed.stall else {"reason": "Syntax_Error", "detail": "Parse error"}
+            return {"ok": False, "stall": stall, "surface": parsed.surface, "revision": self.revision}
+        if not parsed.program.statements:
+            return {
+                "ok": False,
+                "stall": {"reason": "Empty_Program", "source": "KernelSession", "detail": "Empty program."},
+                "surface": parsed.surface,
+                "revision": self.revision,
+            }
+        try:
+            if preview:
+                clone = self._clone_evaluator()
+                seed = uuid.uuid5(self._session_ns, f"eval-preview:{self.revision}:{parsed.compiled_source}").hex
+                val = self._eval_program_raw(clone, parsed.compiled_source, seed, self.max_steps)
+                plain = to_plain_data(val)
+                return {
+                    "ok": True,
+                    "value": plain,
+                    "emitted": [],
+                    "surface": parsed.surface,
+                    "revision": self.revision,
+                }
+            plain = self._commit_call(parsed.compiled_source, kind="eval")
+            return {
+                "ok": True,
+                "value": plain,
+                "emitted": [],
+                "surface": parsed.surface,
+                "revision": self.revision,
+            }
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "stall": {"reason": "Evaluation_Error", "source": "KernelSession", "detail": str(exc)},
+                "surface": parsed.surface,
+                "revision": self.revision,
+            }
+
+    def can_undo(self) -> bool:
+        row = self.db.execute(
+            "SELECT kind FROM uypo_manifest_journal ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        return row is not None and row["kind"] not in ("kernel", "boot", "init")
+
+    def undo(self) -> dict[str, Any]:
+        """Roll back the most recent non-boot/non-kernel journal entry and replay."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute(
+                "SELECT seq, kind, source FROM uypo_manifest_journal ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            if row is None or row["kind"] in ("kernel", "boot", "init"):
+                return {"ok": False, "error": "Nothing to undo.", "revision": self.revision}
+            self.db.execute("DELETE FROM uypo_manifest_journal WHERE seq = ?", (row["seq"],))
+        self._reset()
+        self._sync()
+        return {
+            "ok": True,
+            "undone_revision": row["seq"],
+            "kind": row["kind"],
+            "revision": self.revision,
+            "view": self.view(),
+        }
 
     # ------------------------------------------------------------------
     # Capability Detection & Vocabulary Introspection
@@ -941,46 +1076,8 @@ class KernelSession:
     # ------------------------------------------------------------------
 
     def view(self) -> dict[str, Any]:
-        """Return World.Perceive('player') if available, or a synthesized generic workspace view."""
-        self._sync()
-        if self.has_binding("World"):
-            v = self._read_call('World.Perceive("player")')
-            if isinstance(v, dict):
-                v.setdefault("Actions", [])
-                v.setdefault("State", {})
-                return v
-        if self.has_binding("Perceive"):
-            v = self._read_call("Perceive()")
-            if isinstance(v, dict):
-                v.setdefault("Actions", [])
-                v.setdefault("State", {})
-                return v
-
-        # Generic .uypo program view (no World_Interface required)
-        meta_row = self.db.execute(
-            "SELECT value FROM uypo_manifest_meta WHERE key = 'program_path'"
-        ).fetchone()
-        prog_name = Path(meta_row["value"]).name if meta_row and meta_row["value"] else "Uypocode Workspace"
-        state: dict[str, Any] = {}
-        for name, val in sorted(self.workspace.root_env.bindings.items()):
-            if name.startswith("_Kernel") or name == "Kernel_Runtime":
-                continue
-            if isinstance(val, (FunctionDef, StructureDef, UypoModule)):
-                continue
-            try:
-                plain = to_plain_data(val)
-                json.dumps(plain, allow_nan=False)
-                state[name] = plain
-            except (TypeError, ValueError):
-                state[name] = repr(val)
-        return {
-            "World": prog_name,
-            "Goal": "Interact with the loaded Uypocode workspace using Uypocode or natural language.",
-            "Scene": f"{prog_name} | revision {self.revision} | {len(state)} live bindings",
-            "Status": "playing",
-            "Actions": [],
-            "State": state,
-        }
+        """Return a structured read-only view via the active application adapter."""
+        return self.adapter.view(self)
 
     def notes(self, limit: int = 12) -> dict[str, Any]:
         """Return the active workspace notes snapshot (Open, Facts, Recent, Total)."""
@@ -1001,42 +1098,12 @@ class KernelSession:
         return items if isinstance(items, list) else []
 
     def context(self) -> dict[str, Any]:
-        """Return rich read-only context combining World.Context() + dynamic workspace vocabulary."""
-        self._sync()
-        base: dict[str, Any]
-        if self.has_binding("World"):
-            try:
-                ctx = self._read_call("World.Context()")
-                base = ctx if isinstance(ctx, dict) else {"View": self.view()}
-            except ValueError:
-                base = self.view()
-        else:
-            v = self.view()
-            base = {
-                "World": v["World"],
-                "Status": v["Status"],
-                "Goal": v["Goal"],
-                "Scene": v["Scene"],
-                "Actions": v.get("Actions", []),
-                "State": v.get("State", {}),
-                "Details": {},
-                "Notes": self.notes(limit=8),
-            }
-        base["Vocabulary"] = self.vocabulary_snapshot()
-        return base
+        """Return rich read-only context via the active application adapter."""
+        return self.adapter.context(self)
 
     def preview(self, text: str) -> dict[str, Any]:
-        """Read-only preview of a fixed command (or Uypocode expression in generic mode)."""
-        self._sync()
-        if self.has_world_interface and self.has_binding("CommandAction"):
-            return self._read_call(f"Evaluate(CommandAction({json.dumps(text, ensure_ascii=False)}))")
-        clone = self._clone_evaluator()
-        try:
-            seed = uuid.uuid5(self._session_ns, f"preview:{self.revision}:{text}").hex
-            val = self._eval_program_raw(clone, text, seed, self.max_steps)
-            return {"Allowed": True, "Result": to_plain_data(val)}
-        except ValueError as exc:
-            return {"Allowed": False, "Error": str(exc)}
+        """Read-only preview of a command or expression via the active application adapter."""
+        return self.adapter.preview(self, text)
 
     def play(self, text: str) -> str:
         """Execute a single fixed command or direct expression."""
@@ -1125,84 +1192,52 @@ class KernelSession:
             return res if isinstance(res, dict) else None
         return None
 
+    def _clean_effect_value(self, value: Any, *, depth: int = 0) -> Any:
+        if value is None or depth > 4:
+            return None
+        if isinstance(value, bool) or isinstance(value, (int, float)):
+            return value
+        if isinstance(value, str):
+            trimmed = value.strip()
+            return trimmed if trimmed else None
+        if isinstance(value, dict):
+            sub: dict[str, Any] = {}
+            for sk, sv in value.items():
+                if not isinstance(sk, str) or not _IDENT_RE.match(sk):
+                    continue
+                cleaned_sv = self._clean_effect_value(sv, depth=depth + 1)
+                if cleaned_sv is not None:
+                    sub[sk] = cleaned_sv
+            return sub if sub else None
+        if isinstance(value, list):
+            items = []
+            for elem in value:
+                cleaned_el = self._clean_effect_value(elem, depth=depth + 1)
+                if cleaned_el is not None:
+                    items.append(cleaned_el)
+            return items if items else None
+        return None
+
     def _sanitize_effects(self, raw_effects: Any) -> dict[str, Any]:
-        """Keep only valid Uypocode-identifiable effect keys."""
+        """Recursively keep only valid Uypocode-identifiable effect keys and values."""
         if not isinstance(raw_effects, dict):
             return {}
         clean: dict[str, Any] = {}
         for k, v in raw_effects.items():
             if not isinstance(k, str) or not _IDENT_RE.match(k) or v is None:
                 continue
-            if isinstance(v, dict):
-                sub = {
-                    sk: sv
-                    for sk, sv in v.items()
-                    if isinstance(sk, str) and _IDENT_RE.match(sk) and sv is not None and str(sv).strip() != ""
-                }
-                if sub:
-                    clean[k] = sub
-            elif isinstance(v, str):
-                if v.strip():
-                    clean[k] = v.strip()
-            else:
-                clean[k] = v
+            cleaned_v = self._clean_effect_value(v, depth=1)
+            if cleaned_v is not None:
+                clean[k] = cleaned_v
         return clean
 
     def _build_world_proposal_expr(self, prop: dict[str, Any]) -> tuple[str, str]:
-        """Translate one structured LLM proposal dict into a safe Uypocode proposal expression."""
-        choice = str(prop.get("choice") or "").strip().lower()
-        defer = bool(prop.get("defer_on_block", self.home.defer_on_block_default))
-        if choice == "play":
-            cmd = str(prop.get("command") or prop.get("target") or "").strip()
-            if not cmd:
-                raise ValueError("Missing command for play proposal.")
-            expr = f"CommandAction({uypo_literal(cmd)})"
-            if defer:
-                expr = f"{expr}.Set(\"DeferOnBlock\", True)"
-                if prop.get("summary"):
-                    expr = f"{expr}.Set(\"Summary\", {uypo_literal(str(prop['summary']).strip())})"
-                if prop.get("feedback"):
-                    expr = f"{expr}.Set(\"Feedback\", {uypo_literal(str(prop['feedback']).strip())})"
-            return "play", expr
-
-        if choice == "improvise":
-            intent = str(prop.get("intent") or "act").strip()
-            target = str(prop.get("target") or "scene").strip()
-            summary = str(prop.get("summary") or f"{intent} {target}").strip()
-            raw_cost = prop.get("energy_cost", 0)
-            energy_cost = float(raw_cost) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else 0
-            effects = self._sanitize_effects(prop.get("effects"))
-            feedback = str(prop.get("feedback") or "").strip()
-            expr = (
-                f"ImproviseAction({uypo_literal(intent)}, {uypo_literal(target)}, {uypo_literal(summary)}, "
-                f"EnergyCost = {uypo_literal(energy_cost)}, Effects = {uypo_literal(effects)}, "
-                f"Feedback = {uypo_literal(feedback)})"
-            )
-            if defer:
-                expr = f"{expr}.Set(\"DeferOnBlock\", True)"
-            return "improvise", expr
-
-        if choice == "note":
-            summary = str(prop.get("summary") or prop.get("feedback") or "").strip()
-            if not summary:
-                raise ValueError("Missing summary for note proposal.")
-            kind = str(prop.get("kind") or "outcome").strip().lower()
-            if kind not in ("outcome", "open_thread", "observation", "world_fact", "stall"):
-                kind = "outcome"
-            status = str(prop.get("status") or ("open" if kind in ("open_thread", "stall") else "noted")).strip().lower()
-            if status not in ("open", "revisited", "noted", "resolved", "superseded"):
-                status = "noted"
-            subject_raw = prop.get("subject")
-            subject = str(subject_raw).strip() if isinstance(subject_raw, str) and subject_raw.strip() else None
-            feedback = str(prop.get("feedback") or "").strip()
-            expr = (
-                f"NoteAction({uypo_literal(summary)}, Kind = {uypo_literal(kind)}, "
-                f"Subject = {uypo_literal(subject)}, Status = {uypo_literal(status)}, "
-                f"Feedback = {uypo_literal(feedback)})"
-            )
-            return "note", expr
-
-        raise ValueError(f"Unsupported world batch proposal choice: {choice!r}")
+        """Translate one structured LLM proposal dict via the extracted World_Interface adapter."""
+        return build_world_proposal_expr(
+            prop,
+            defer_on_block_default=self.home.defer_on_block_default,
+            sanitize_effects=self._sanitize_effects,
+        )
 
     def _execute_extend(self, prop: dict[str, Any], raw_input: str) -> dict[str, Any]:
         """Validate a generated Uypocode extension in isolation before touching the active workspace."""
@@ -1412,59 +1447,8 @@ class KernelSession:
     # ------------------------------------------------------------------
 
     def _offline_turn(self, cleaned: list[str]) -> dict[str, Any]:
-        """Deterministic offline turn when no LLM provider is configured."""
-        narrations: list[str] = []
-        effects: list[dict[str, Any]] = []
-        feedback_items: list[str] = []
-
-        if self.has_world_interface:
-            for item in cleaned:
-                decision = self.preview(item)
-                if isinstance(decision, dict) and decision.get("Allowed"):
-                    result = self._commit_call(f"Apply(CommandAction({uypo_literal(item)}))", kind="turn")
-                    narrations.append(str(result))
-                    effects.append({"choice": "play", "input": item, "summary": str(result), "status": "applied"})
-                else:
-                    note_feedback = f"Noted for open play: {item}"
-                    try:
-                        self._add_note(
-                            f"Player input without a fixed rule: {item}",
-                            kind="open_thread",
-                            status="open",
-                            feedback=note_feedback,
-                        )
-                    except ValueError:
-                        pass
-                    effects.append({"choice": "note", "input": item, "summary": note_feedback, "status": "deferred"})
-                    feedback_items.append(f"Held as an open workspace note ({item!r}).")
-        else:
-            # Generic .uypo program offline execution
-            for item in cleaned:
-                parsed = self.parser.parse(item, mode="Guided")
-                if parsed.ok and parsed.program and parsed.program.statements:
-                    try:
-                        val = self._commit_call(parsed.compiled_source, kind="turn")
-                        rendered = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
-                        narrations.append(rendered)
-                        effects.append({"choice": "eval", "input": item, "summary": rendered, "status": "applied"})
-                        continue
-                    except ValueError as exc:
-                        effects.append({"choice": "eval", "input": item, "summary": str(exc), "status": "blocked"})
-                        feedback_items.append(str(exc))
-                        continue
-                note_fb = f"Noted: {item}"
-                self._add_note(item, kind="open_thread", status="open", feedback=note_fb)
-                effects.append({"choice": "note", "input": item, "summary": note_fb, "status": "deferred"})
-                feedback_items.append(note_fb)
-
-        return {
-            "narration": "\n".join(narrations),
-            "perspective": "",
-            "effects": effects,
-            "notes": self.open_notes(),
-            "feedback": " ".join(feedback_items),
-            "view": self.view(),
-        }
+        """Deterministic offline turn delegated to the active application adapter."""
+        return self.adapter.offline_turn(self, cleaned)
 
     # ------------------------------------------------------------------
     # Token-Budgeted Workspace Chunking & Multi-Chunk Digest
@@ -1490,157 +1474,18 @@ class KernelSession:
         return out
 
     def _compact_object(self, obj: dict[str, Any]) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "Name": obj.get("Name"),
-            "Material": obj.get("Material"),
-            "Quantity": obj.get("Quantity"),
-            "Durability": obj.get("Durability"),
-        }
-        if obj.get("Container"):
-            out["Container"] = obj["Container"]
-        if obj.get("Uses"):
-            out["Uses"] = obj["Uses"]
-        return out
+        return compact_world_object(obj)
 
     def _compact_world_core(self, full_ctx: dict[str, Any], open_notes: list[dict[str, Any]]) -> dict[str, Any]:
-        """Focused, non-duplicated scene core for a World_Interface world."""
-        details = full_ctx.get("Details") if isinstance(full_ctx.get("Details"), dict) else {}
-        place = details.get("Place") if isinstance(details.get("Place"), dict) else {}
-        compact_place: dict[str, Any] = {}
-        if place:
-            compact_place = {
-                "Name": place.get("Name"),
-                "Detail": place.get("Detail"),
-                "Exits": place.get("Exits", []),
-                "Objects": [
-                    self._compact_object(o)
-                    for o in (place.get("Objects") or [])
-                    if isinstance(o, dict)
-                ],
-            }
-        other_chars = details.get("OtherCharacters") if isinstance(details.get("OtherCharacters"), list) else []
-        roster = [
-            {
-                "Name": ch.get("Name"),
-                "Location": ch.get("Location"),
-                "Mood": ch.get("Mood"),
-            }
-            for ch in other_chars
-            if isinstance(ch, dict)
-        ]
-        core: dict[str, Any] = {
-            "World": full_ctx.get("World"),
-            "Status": full_ctx.get("Status"),
-            "Goal": full_ctx.get("Goal"),
-            "Scene": full_ctx.get("Scene"),
-            "Actions": full_ctx.get("Actions", []),
-            "State": full_ctx.get("State", {}),
-            "OpenNotes": [self._compact_note(n) for n in open_notes if isinstance(n, dict)],
-        }
-        if compact_place:
-            core["Place"] = compact_place
-        if isinstance(details.get("CharactersHere"), list):
-            core["CharactersHere"] = details["CharactersHere"]
-        if roster:
-            core["OtherCharactersRoster"] = roster
-        if isinstance(details.get("Rules"), dict):
-            core["Rules"] = details["Rules"]
-        return core
+        return compact_world_core(full_ctx, open_notes)
 
     def _build_workspace_chunks(
         self,
         inputs: Sequence[str],
         full_ctx: dict[str, Any],
     ) -> tuple[dict[str, Any], list[tuple[str, int, Any]]]:
-        """Split the workspace into a compact core plus prioritized semantic chunks."""
-        joined_low = " ".join(inputs).lower()
-        tokens = set(re.findall(r"[a-z0-9_]+", joined_low))
-        build_cues = {"build", "fence", "enclosure", "construct", "craft", "extend", "wood", "hammer", "carpentry", "relation", "structure", "gate", "repair", "make"}
-        wants_build = bool(tokens & build_cues)
-        social_cues = {"hello", "hi", "hey", "goodbye", "bye", "greet", "say", "tell", "ask", "call", "wave", "speak", "talk", "everyone", "both", "all"}
-        wants_social = bool(tokens & social_cues)
-
-        open_notes = self.open_notes()
-        notes_text = " ".join(str(n.get("Summary") or "") for n in open_notes if isinstance(n, dict)).lower()
-        vocab = full_ctx.get("Vocabulary") if isinstance(full_ctx.get("Vocabulary"), dict) else {}
-        chunks: list[tuple[str, int, Any]] = []
-
-        if self.has_world_interface:
-            core = self._compact_world_core(full_ctx, open_notes)
-            details = full_ctx.get("Details") if isinstance(full_ctx.get("Details"), dict) else {}
-
-            # Off-screen character chunks (high priority when addressed or mentioned)
-            other_chars = details.get("OtherCharacters") if isinstance(details.get("OtherCharacters"), list) else []
-            for ch in other_chars:
-                if not isinstance(ch, dict):
-                    continue
-                cname = str(ch.get("Name") or "character")
-                clow = cname.lower()
-                if clow in joined_low:
-                    prio = 100
-                elif wants_social or clow in notes_text:
-                    prio = 75
-                else:
-                    prio = 25
-                chunks.append((f"character:{cname}", prio, ch))
-
-            # Construction chunk
-            if isinstance(details.get("Construction"), dict):
-                chunks.append(("construction", 95 if wants_build else 30, details["Construction"]))
-
-            # Emergent world facts chunk
-            notes_block = full_ctx.get("Notes") if isinstance(full_ctx.get("Notes"), dict) else {}
-            facts = notes_block.get("Facts") if isinstance(notes_block.get("Facts"), list) else []
-            if facts:
-                compact_facts = [self._compact_note(f) for f in facts if isinstance(f, dict)]
-                chunks.append(("world_facts", 60, compact_facts))
-
-            # Vocabulary chunks (relevant when extending/building or explicitly naming symbols)
-            structs = vocab.get("structures") if isinstance(vocab.get("structures"), dict) else {}
-            if structs:
-                for cname, cdata in _slice_mapping_chunks("structures", structs):
-                    mentioned = any(k.lower() in joined_low for k in cdata)
-                    prio = 90 if (wants_build or mentioned) else 10
-                    chunks.append((cname, prio, cdata))
-
-            funcs = vocab.get("functions") if isinstance(vocab.get("functions"), list) else []
-            if funcs:
-                for cname, cdata in _slice_list_chunks("functions", funcs):
-                    mentioned = any(str(f).split("(", 1)[0].lower() in joined_low for f in cdata)
-                    prio = 85 if (wants_build or mentioned) else 5
-                    chunks.append((cname, prio, cdata))
-
-            return core, chunks
-
-        # Generic non-world .uypo program: split all live bindings, structures, functions, and dictionaries
-        state = full_ctx.get("State") if isinstance(full_ctx.get("State"), dict) else {}
-        core = {
-            "World": full_ctx.get("World"),
-            "Status": full_ctx.get("Status"),
-            "Scene": full_ctx.get("Scene"),
-            "OpenNotes": [self._compact_note(n) for n in open_notes if isinstance(n, dict)],
-            "BindingNames": sorted(state.keys()),
-        }
-        for cname, cdata in _slice_mapping_chunks("state", state):
-            mentioned = any(k.lower() in joined_low for k in cdata)
-            chunks.append((cname, 100 if mentioned else 70, cdata))
-
-        structs = vocab.get("structures") if isinstance(vocab.get("structures"), dict) else {}
-        for cname, cdata in _slice_mapping_chunks("structures", structs):
-            mentioned = any(k.lower() in joined_low for k in cdata)
-            chunks.append((cname, 95 if mentioned else 60, cdata))
-
-        funcs = vocab.get("functions") if isinstance(vocab.get("functions"), list) else []
-        for cname, cdata in _slice_list_chunks("functions", funcs):
-            mentioned = any(str(f).split("(", 1)[0].lower() in joined_low for f in cdata)
-            chunks.append((cname, 90 if mentioned else 55, cdata))
-
-        avail = vocab.get("available_dictionaries") if isinstance(vocab.get("available_dictionaries"), list) else []
-        for cname, cdata in _slice_list_chunks("available_dicts", avail):
-            mentioned = any(str(d.get("name", "")).lower() in joined_low for d in cdata if isinstance(d, dict))
-            chunks.append((cname, 90 if mentioned else 20, cdata))
-
-        return core, chunks
+        """Split the workspace into a compact core plus prioritized semantic chunks via the active adapter."""
+        return self.adapter.compact_context(self, inputs, full_ctx, self.open_notes())
 
     def _digest_overflow_chunks(
         self,
@@ -1675,7 +1520,11 @@ class KernelSession:
                     _compact_json({"inputs": list(inputs), "chunks": batch}),
                     temperature=self.home.temperature,
                 )
-            except (RuntimeError, ValueError):
+            except RuntimeError as exc:
+                if self._is_llm_network_error(exc):
+                    raise
+                continue
+            except ValueError:
                 continue
             if resp.get("relevant") and isinstance(resp.get("facts"), list):
                 for fact in resp["facts"][:6]:
@@ -1838,7 +1687,11 @@ class KernelSession:
                     prompt_text,
                     temperature=self.home.temperature,
                 )
-            except (RuntimeError, ValueError):
+            except RuntimeError as exc:
+                if self._is_llm_network_error(exc):
+                    raise
+                continue
+            except ValueError:
                 continue
             updates = reply.get("updates")
             if not isinstance(updates, list):
@@ -1862,6 +1715,53 @@ class KernelSession:
                     continue
         return feedback_lines
 
+    @staticmethod
+    def _is_llm_network_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return any(
+            token in msg
+            for token in (
+                "network request failed",
+                "10061",
+                "connection refused",
+                "urlopen error",
+                "timed out",
+                "actively refused",
+            )
+        )
+
+    def _looks_like_direct_uypocode(self, text: str) -> bool:
+        """Return True when ``text`` is explicit Uypocode that should execute deterministically without an LLM."""
+        s = text.strip()
+        if not s:
+            return False
+        parsed = self.parser.parse(s, mode="Strict")
+        if not parsed.ok or not parsed.program or not parsed.program.statements:
+            return False
+        # Require explicit Uypocode syntax markers OR exact live workspace binding (when not in prose-game mode)
+        syntax_markers = (":=", "=", "(", ")", ".", "[", "]", "{", "}", "+", "-", "*", "/", "%", "==", "!=", "<", ">")
+        kw_prefixes = ("Import ", "Structure ", "Function ", "Relation ", "Transaction ", "Must ", "If ", "While ", "When ", "Return ", "Sketch ")
+        if any(m in s for m in syntax_markers) or s.startswith(kw_prefixes):
+            return True
+        if not self.has_world_interface:
+            if s in self.evaluator.workspace.root_env.bindings or s in ("True", "False", "Null"):
+                return True
+            if s[0].isdigit() or (s[0] == '"' and s[-1] == '"'):
+                return True
+        return False
+
+    def _offline_turn_response(self, cleaned: list[str], *, fallback_note: str = "") -> dict[str, Any]:
+        out = self._offline_turn(cleaned)
+        out.setdefault("confidence", 1.0)
+        out.setdefault("goal_status", "done")
+        out.setdefault("needs_user", False)
+        out.setdefault("question", "")
+        out.setdefault("options", [])
+        if fallback_note:
+            existing_fb = str(out.get("feedback") or "").strip()
+            out["feedback"] = f"{existing_fb} {fallback_note}".strip() if existing_fb else fallback_note
+        return out
+
     def turn(
         self,
         inputs: Sequence[str],
@@ -1873,14 +1773,13 @@ class KernelSession:
         if not cleaned:
             raise ValueError("Provide at least one input for a turn.")
 
-        if not self.provider.available:
-            out = self._offline_turn(cleaned)
-            out.setdefault("confidence", 1.0)
-            out.setdefault("goal_status", "done")
-            out.setdefault("needs_user", False)
-            out.setdefault("question", "")
-            out.setdefault("options", [])
-            return out
+        # Direct Uypocode expressions or latched offline sessions execute deterministically without LLM calls.
+        if (
+            not self.provider.available
+            or self._llm_offline_fallback
+            or all(self._looks_like_direct_uypocode(item) for item in cleaned)
+        ):
+            return self._offline_turn_response(cleaned)
 
         self._turn_counter += 1
         turn_id = f"turn-{self.revision}-{self._turn_counter}"
@@ -1915,19 +1814,32 @@ class KernelSession:
         }
         if goal_context:
             encode_base["goal_context"] = goal_context
-        adjudicate_prompt_json = self._fit_payload_with_chunking(
-            self.home.adjudicate_prompt,
-            encode_base,
-            chunks,
-            cleaned,
-        )
-
-        # Stage B: LLM Adjudication (Hybrid Option C)
-        adjudication = self.provider.complete_json(
-            self.home.adjudicate_prompt,
-            adjudicate_prompt_json,
-            temperature=self.home.temperature,
-        )
+        if self._recent_history:
+            encode_base["recent_turns"] = self._recent_history[-3:]
+        # Stage A.2 & B: Chunk-fit + LLM Adjudication (Hybrid Option C) with fast offline fallback
+        try:
+            adjudicate_prompt_json = self._fit_payload_with_chunking(
+                self.home.adjudicate_prompt,
+                encode_base,
+                chunks,
+                cleaned,
+            )
+            adjudication = self.provider.complete_json(
+                self.home.adjudicate_prompt,
+                adjudicate_prompt_json,
+                temperature=self.home.temperature,
+            )
+        except RuntimeError as exc:
+            if not self._is_llm_network_error(exc):
+                raise
+            self._llm_offline_fallback = True
+            return self._offline_turn_response(
+                cleaned,
+                fallback_note=(
+                    f"Ollama is not running locally; switched this session to offline mode "
+                    f"(start Ollama to enable LLM narration)."
+                ),
+            )
         raw_proposals = adjudication.get("proposals")
         proposals = raw_proposals if isinstance(raw_proposals, list) else []
         proposals = proposals[: self.home.max_batch_proposals]
@@ -2080,10 +1992,24 @@ class KernelSession:
         # Stage D.2: Ground-truth Narration (focused & token-budgeted from committed outcomes)
         post_view = self.view()
         narrate_characters: list[dict[str, Any]] = []
+        narrate_place: dict[str, Any] = {}
         if self.has_binding("World"):
             try:
                 post_ctx = self._read_call("World.Context()")
                 details = post_ctx.get("Details") if isinstance(post_ctx, dict) and isinstance(post_ctx.get("Details"), dict) else {}
+                raw_place = details.get("Place")
+                if isinstance(raw_place, dict):
+                    narrate_place = {
+                        "Name": raw_place.get("Name"),
+                        "Label": raw_place.get("Label") or raw_place.get("Name"),
+                        "Detail": raw_place.get("Detail"),
+                        "Exits": raw_place.get("Exits") or [],
+                        "Objects": [
+                            str(o.get("Name"))
+                            for o in (raw_place.get("Objects") or [])
+                            if isinstance(o, dict) and o.get("Name")
+                        ],
+                    }
                 here_chars = details.get("CharactersHere") if isinstance(details.get("CharactersHere"), list) else []
                 narrate_characters.extend(c for c in here_chars if isinstance(c, dict))
                 mentioned_blob = (
@@ -2108,6 +2034,8 @@ class KernelSession:
             "note_feedback": note_feedback,
             "story_title": post_view.get("World"),
             "current_location": current_loc or None,
+            "current_place": narrate_place or None,
+            "recent_turns": self._recent_history[-3:],
             "current_status": post_view.get("Status"),
             "current_scene": post_view.get("Scene"),
             "available_actions": post_view.get("Actions", []),
@@ -2119,11 +2047,21 @@ class KernelSession:
             narrate_payload,
             self._prompt_char_budget(self.home.narrate_prompt),
         )
-        narration_obj = self.provider.complete_json(
-            self.home.narrate_prompt,
-            narrate_json,
-            temperature=self.home.temperature,
-        )
+        try:
+            narration_obj = self.provider.complete_json(
+                self.home.narrate_prompt,
+                narrate_json,
+                temperature=self.home.temperature,
+            )
+        except RuntimeError as exc:
+            if not self._is_llm_network_error(exc):
+                raise
+            summaries = [str(e.get("summary") or "") for e in effects if isinstance(e, dict) and e.get("summary")]
+            narration_obj = {
+                "narration": " ".join(summaries) if summaries else post_view.get("Scene", ""),
+                "perspective": perspective,
+                "feedback": f"LLM provider '{self.provider.name}' unreachable during narration; showing committed workspace outcome.",
+            }
         narration = str(narration_obj.get("narration") or "").strip()
         final_perspective = str(narration_obj.get("perspective") or perspective or "").strip()
         if current_loc and final_perspective.lower() == current_loc.lower():
@@ -2133,6 +2071,19 @@ class KernelSession:
         # Deduplicate while preserving order
         seen_fb: set[str] = set()
         merged_feedback = " ".join(f for f in all_feedback if not (f in seen_fb or seen_fb.add(f)))
+
+        # Record compact turn summary for cross-turn coherence
+        hist_summary = narration[:180] if narration else "; ".join(
+            str(e.get("summary") or "") for e in effects if isinstance(e, dict) and e.get("status") == "applied"
+        )[:180]
+        if hist_summary:
+            self._recent_history.append({
+                "input": " ; ".join(cleaned)[:100],
+                "location": current_loc or "",
+                "outcome": hist_summary,
+            })
+            if len(self._recent_history) > 4:
+                self._recent_history = self._recent_history[-4:]
 
         return {
             "narration": narration,
@@ -2294,6 +2245,7 @@ class KernelSession:
 def open_kernel_session(
     *,
     home_dir: str | Path | None = None,
+    kernel_name: str | None = None,
     target: str | Path | None = None,
     workspace: str | Path | None = None,
     provider: LLMProvider | None = None,
@@ -2302,13 +2254,16 @@ def open_kernel_session(
     threshold: float | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
+    extra_dict_paths: Sequence[str | Path] = (),
+    max_steps: int | None = None,
+    adapter_name: str | None = None,
 ):
     """Open or automatically resume a kernel-driven Uypocessor session.
 
     - Fresh workspace: bootstraps kernel + dictionaries + target atomically; discards on partial failure.
     - Existing workspace: reopens without reloading ``.uypo`` files and preserves live state, extensions, and notes.
     """
-    home = load_kernel_home(home_dir)
+    home = load_kernel_home(home_dir, kernel_name=kernel_name)
     resolved_provider = provider if provider is not None else create_provider(
         provider=provider_name,
         model=model,
@@ -2333,6 +2288,9 @@ def open_kernel_session(
                 home=home,
                 provider=resolved_provider,
                 threshold=threshold,
+                extra_dict_paths=tuple(Path(p) for p in extra_dict_paths),
+                max_steps=max_steps,
+                adapter_name=adapter_name,
             )
             if existing:
                 session.initialize()

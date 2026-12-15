@@ -121,7 +121,8 @@ def _scope(processor, failure):
     if not isinstance(call, ast.CallExpr) or not isinstance(call.callee, ast.AttrAccess):
         raise GenerationError("Expected a direct instance call.")
     scope = RelationScope(processor.loader.evaluator, ws.root_env, instance, call, miss)
-    if scope.run() != failure.discovery:
+    scope_disc = scope.run()
+    if (scope_disc.status, scope_disc.suggestions) != (failure.discovery.status, failure.discovery.suggestions):
         raise GenerationError("The original call scope is unavailable. Use a top-level call.")
     return scope
 

@@ -220,9 +220,75 @@ def _probe(processor, candidate, program, case, alternate=None):
         return dict(observation=observation, before=before, after=_state(ws, args))
 
 
+def _check_property(processor, candidate, program, decl, prop_spec):
+    """Run one deterministic property-based check in isolated preview workspaces.
+
+    Supported property kinds:
+    - ``{"name": ..., "kind": "always_typed", "cases": [{"fields": ..., "args": ...}, ...]}``
+    - ``{"name": ..., "kind": "monotonic_bool", "cases": [...]}`` (False -> True non-decreasing sequence)
+    - ``{"name": ..., "kind": "monotonic_number", "cases": [...]}`` (non-decreasing numeric outputs)
+    - ``{"name": ..., "kind": "symmetric", "pairs": [[case_a, case_b], ...]}`` (f(a) == f(b))
+    - ``{"name": ..., "kind": "non_negative", "cases": [...]}`` (numeric output >= 0)
+    """
+    if not isinstance(prop_spec, dict) or not isinstance(prop_spec.get("kind"), str):
+        raise ValidationError("Property test must be a dict with 'kind'.")
+    kind = prop_spec["kind"]
+    name = str(prop_spec.get("name") or kind)
+
+    def eval_case(raw_case):
+        probe_case = {"fields": raw_case.get("fields", {}), "args": raw_case.get("args", []), "expected": None}
+        row = _probe(processor, candidate, program, probe_case)
+        return row
+
+    if kind == "symmetric":
+        pairs = prop_spec.get("pairs")
+        if not isinstance(pairs, list) or not pairs:
+            raise ValidationError("Symmetric property requires nonempty 'pairs'.")
+        obs_rows = []
+        passed = True
+        for pair in pairs:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValidationError("Each symmetric pair must have 2 cases.")
+            ra, rb = eval_case(pair[0]), eval_case(pair[1])
+            obs_rows.append({"a": ra, "b": rb})
+            va, vb = ra["observation"], rb["observation"]
+            if (ra["before"] != ra["after"] or rb["before"] != rb["after"]
+                    or not va.get("typed") or not vb.get("typed")
+                    or va.get("value") != vb.get("value")):
+                passed = False
+        return {"name": name, "kind": kind, "passed": passed, "rows": obs_rows}
+
+    cases = prop_spec.get("cases")
+    if not isinstance(cases, list) or not cases:
+        raise ValidationError(f"Property {kind!r} requires nonempty 'cases'.")
+    rows = [eval_case(c) for c in cases]
+    no_mut = all(r["before"] == r["after"] for r in rows)
+    all_typed = all(r["observation"].get("typed", False) for r in rows)
+    vals = [r["observation"].get("value") for r in rows]
+
+    if kind == "always_typed":
+        ok = no_mut and all_typed
+    elif kind == "monotonic_bool":
+        ok = no_mut and all_typed and all(isinstance(v, bool) for v in vals) and all(
+            (not vals[i]) or vals[i + 1] for i in range(len(vals) - 1)
+        )
+    elif kind == "monotonic_number":
+        ok = no_mut and all_typed and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals) and all(
+            vals[i] <= vals[i + 1] for i in range(len(vals) - 1)
+        )
+    elif kind == "non_negative":
+        ok = no_mut and all_typed and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 for v in vals
+        )
+    else:
+        raise ValidationError(f"Unsupported property test kind: {kind!r}")
+    return {"name": name, "kind": kind, "passed": ok, "rows": rows}
+
+
 def validate_relation(processor: Processor, candidate: gen.Candidate, *, example: dict,
-                      counterexample: dict) -> Trial:
-    """Check a generated candidate against independent, explicit JSON fixtures."""
+                      counterexample: dict, boundaries: list[dict] | tuple[dict, ...] = (),
+                      properties: list[dict] | tuple[dict, ...] = ()) -> Trial:
+    """Check a generated candidate against independent, explicit JSON fixtures, boundaries, and properties."""
     processor._review_receipt = None
     _verify(processor, candidate)
     parsed = processor.parser.parse(candidate.source, mode="Strict")
@@ -230,9 +296,17 @@ def validate_relation(processor: Processor, candidate: gen.Candidate, *, example
     receiver = processor.workspace.instances[processor.last_relation_miss.resolution.receiver_id]
     ev = processor.loader.evaluator
     cases = [example, counterexample]
+    boundary_list = list(boundaries or ())
+    property_list = list(properties or ())
     try:
         a, b = [_fixture(ev, receiver, decl, case) for case in cases]
+        for bcase in boundary_list:
+            if not isinstance(bcase, dict):
+                raise ValidationError("Each boundary fixture must be a JSON object.")
+            _fixture(ev, receiver, decl, {k: v for k, v in bcase.items() if k != "label"})
         cases = json.loads(json.dumps(cases, allow_nan=False))
+        boundary_list = json.loads(json.dumps(boundary_list, allow_nan=False))
+        property_list = json.loads(json.dumps(property_list, allow_nan=False))
     except (TypeError, ValueError, RecursionError) as exc:
         raise ValidationError(str(exc)) from exc
     if (uypo_equals(a[0], b[0]) and uypo_equals(UypoRecord(receiver.fields | a[1]),
@@ -245,6 +319,10 @@ def validate_relation(processor: Processor, candidate: gen.Candidate, *, example
     passed = dict.fromkeys(candidate.required_checks, False)
     passed.update(Single_Declaration=True, Signature=True, No_Collision=True)
     evidence = dict(candidate_id=candidate.candidate_id, trial_id=trial_id, fixtures=cases)
+    if boundary_list:
+        evidence["boundaries"] = boundary_list
+    if property_list:
+        evidence["properties"] = property_list
     try:
         _audit(processor, candidate, decl, receiver)
     except (gen.GenerationError, RecursionError) as exc:
@@ -261,15 +339,46 @@ def validate_relation(processor: Processor, candidate: gen.Candidate, *, example
 
         try:
             first, replay = run(), run()
+            boundary_first = [
+                _probe(processor, candidate, parsed.program, {k: v for k, v in bc.items() if k != "label"})
+                for bc in boundary_list
+            ]
+            boundary_replay = [
+                _probe(processor, candidate, parsed.program, {k: v for k, v in bc.items() if k != "label"})
+                for bc in boundary_list
+            ]
+            prop_first = [_check_property(processor, candidate, parsed.program, decl, ps) for ps in property_list]
+            prop_replay = [_check_property(processor, candidate, parsed.program, decl, ps) for ps in property_list]
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
         evidence.update(first=first, replay=replay)
-        passed["Replay"] = gen._digest(first) == gen._digest(replay)
-        passed["No_Mutation"] = all(r["before"] == r["after"] for r in first + replay)
+        if boundary_list:
+            evidence.update(boundary_first=boundary_first, boundary_replay=boundary_replay)
+        if property_list:
+            evidence.update(property_first=prop_first, property_replay=prop_replay)
+        replay_ok = (
+            gen._digest(first) == gen._digest(replay)
+            and gen._digest(boundary_first) == gen._digest(boundary_replay)
+            and gen._digest(prop_first) == gen._digest(prop_replay)
+        )
+        passed["Replay"] = replay_ok
+        passed["No_Mutation"] = (
+            all(r["before"] == r["after"] for r in first + replay + boundary_first + boundary_replay)
+        )
         for index, kind in enumerate(("Example", "Counterexample")):
             results = [rows[index]["observation"] for rows in (first, replay)]
             passed[kind] = all(r.get("matches", False) for r in results)
             passed["Signature"] &= all(r.get("typed", False) for r in results)
+        if boundary_list:
+            b_ok = all(
+                r["observation"].get("matches", False) and r["observation"].get("typed", False)
+                for r in boundary_first + boundary_replay
+            )
+            passed["Example"] &= b_ok
+            passed["Signature"] &= b_ok
+        if property_list:
+            p_ok = all(pr["passed"] for pr in prop_first + prop_replay)
+            passed["Example"] &= p_ok
         if candidate.effect == "Pure":
             passed["Independent_Of_State"] = all(
                 "value" in row["observation"] and row["observation"] == other["observation"]

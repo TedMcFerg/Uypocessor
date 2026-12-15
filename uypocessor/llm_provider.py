@@ -11,10 +11,15 @@ from dataclasses import dataclass
 from http.client import HTTPException
 import json
 import os
+from pathlib import Path
 import re
-from typing import Any
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Sequence
 from urllib.error import HTTPError
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
 DEFAULT_TIMEOUT_SECONDS = 300
@@ -520,3 +525,159 @@ def create_provider(
     if kind == "anthropic":
         return AnthropicProvider(model=resolved_model, api_base=api_base, api_key=api_key, timeout=resolved_timeout)
     raise ValueError(f"Unsupported LLM provider: {kind!r}. Choose from ollama, openai, gemini, anthropic, or none.")
+
+
+# ----------------------------------------------------------------------
+# Local Ollama Auto-Detection, Auto-Start & Persistent LLM Settings
+# ----------------------------------------------------------------------
+
+
+def _ollama_origin(api_base: str | None = None) -> str:
+    raw = (api_base or os.environ.get("UYPOCESSOR_OLLAMA_URL") or DEFAULT_OLLAMA_CHAT_URL).strip()
+    parsed = urlparse(raw)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return "http://127.0.0.1:11434"
+
+
+def _is_local_origin(origin: str) -> bool:
+    host = (urlparse(origin).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+
+def find_ollama_executable() -> str | None:
+    """Locate the local ``ollama`` CLI executable if installed."""
+    found = shutil.which("ollama")
+    if found:
+        return found
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            cand = Path(local_app) / "Programs" / "Ollama" / "ollama.exe"
+            if cand.is_file():
+                return str(cand)
+    return None
+
+
+def check_ollama_status(api_base: str | None = None, *, timeout: float = 1.5) -> dict[str, Any]:
+    """Probe the local/configured Ollama daemon via ``GET /api/tags``."""
+    origin = _ollama_origin(api_base)
+    tags_url = f"{origin}/api/tags"
+    cli_path = find_ollama_executable() if _is_local_origin(origin) else None
+    try:
+        req = Request(tags_url, method="GET")
+        with urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(MAX_RESPONSE_BYTES)
+        data = json.loads(raw.decode("utf-8"))
+        raw_models = data.get("models") if isinstance(data, dict) else []
+        models = [
+            str(m.get("name") or m.get("model")).strip()
+            for m in (raw_models or [])
+            if isinstance(m, dict) and str(m.get("name") or m.get("model") or "").strip()
+        ]
+        return {"running": True, "models": models, "base": origin, "cli_path": cli_path, "started": False}
+    except (OSError, HTTPException, ValueError):
+        return {"running": False, "models": [], "base": origin, "cli_path": cli_path, "started": False}
+
+
+def ensure_ollama_running(
+    api_base: str | None = None,
+    *,
+    wait_seconds: float = 8.0,
+) -> dict[str, Any]:
+    """Start local ``ollama serve`` in the background if not already running."""
+    status = check_ollama_status(api_base, timeout=1.5)
+    if status["running"]:
+        return status
+    origin = status["base"]
+    if not _is_local_origin(origin):
+        return status
+    cli_path = status["cli_path"]
+    if not cli_path:
+        return status
+
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        subprocess.Popen([cli_path, "serve"], **popen_kwargs)
+    except OSError:
+        return status
+
+    deadline = time.monotonic() + max(1.0, float(wait_seconds))
+    while time.monotonic() < deadline:
+        time.sleep(0.4)
+        probe = check_ollama_status(api_base, timeout=1.0)
+        if probe["running"]:
+            probe["started"] = True
+            return probe
+    return status
+
+
+def resolve_installed_ollama_model(
+    preferred_model: str | None,
+    installed_models: Sequence[str],
+) -> str | None:
+    """Match ``preferred_model`` against installed Ollama models, falling back to an installed model."""
+    models = [m.strip() for m in installed_models if m and m.strip()]
+    if not models:
+        return preferred_model
+    if preferred_model:
+        pref = preferred_model.strip()
+        if pref in models:
+            return pref
+        pref_base = pref.split(":", 1)[0].lower()
+        for m in models:
+            if m.split(":", 1)[0].lower() == pref_base:
+                return m
+    return models[0]
+
+
+def detect_cloud_api_keys() -> dict[str, bool]:
+    """Report which standard cloud API key environment variables are currently set."""
+    return {
+        "openai": bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("UYPOCESSOR_API_KEY")),
+        "gemini": bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or os.environ.get("UYPOCESSOR_API_KEY")),
+        "anthropic": bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("UYPOCESSOR_API_KEY")),
+    }
+
+
+def _settings_path(workspace_dir: str | Path) -> Path:
+    return Path(workspace_dir).resolve() / "llm_settings.json"
+
+
+def load_llm_settings(workspace_dir: str | Path) -> dict[str, Any]:
+    """Load saved user LLM preferences from ``workspace/llm_settings.json`` (if present)."""
+    path = _settings_path(workspace_dir)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_llm_settings(workspace_dir: str | Path, settings: dict[str, Any]) -> Path:
+    """Persist user LLM preferences (excluding secrets) to ``workspace/llm_settings.json``."""
+    path = _settings_path(workspace_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    clean = {
+        "provider": settings.get("provider"),
+        "model": settings.get("model"),
+        "api_base": settings.get("api_base"),
+        "auto_start_ollama": bool(settings.get("auto_start_ollama", True)),
+    }
+    path.write_text(json.dumps(clean, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return path

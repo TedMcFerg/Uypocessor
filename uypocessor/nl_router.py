@@ -10,6 +10,12 @@ from typing import Sequence
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from .dictionary_index import (
+    ContextBudgetManager,
+    ContextSlice,
+    DiscoveryContext,
+    tokenize,
+)
 from .evaluator import UypoInstance, UypoProductiveStall, UypoRecord, UypoSketch
 from .processor import Processor, Result
 from .slang import SlangDictionary
@@ -19,6 +25,7 @@ from .uypo_writer import project_module_schemas
 DEFAULT_OLLAMA_MODEL = "ornith-1.5:9b"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
 DEFAULT_CONFIDENCE_THRESHOLD = 0.50
+DEFAULT_CATALOG_TOKEN_BUDGET = 900
 MAX_RESPONSE_BYTES = 131_072
 MAX_REPAIR_ATTEMPTS = 2
 MAX_RUNTIME_REPAIRS = 1
@@ -217,21 +224,59 @@ def _format_schema_block(processor: Processor) -> str:
     return "ACTIVE BINDINGS:\n(none)\n"
 
 
-def _format_catalog_block(processor: Processor, *, max_chars: int = 1600) -> str:
-    """Compact list of available (not yet imported) dictionaries for general on-demand imports."""
-    loaded = set(processor.workspace.modules.keys())
-    lines = []
-    for entry in processor.catalog():
-        if entry["name"] in loaded:
-            continue
-        exports = ", ".join(entry["exports"][:4])
-        if len(entry["exports"]) > 4:
-            exports += ", ..."
-        lines.append(f'  - {entry["name"]}@"{entry["version"]}" [{exports}]')
-    if not lines:
-        return ""
-    text = "AVAILABLE DICTIONARIES (import with `Import Name@\"ver\" as Alias`):\n" + "\n".join(lines)
-    return text[:max_chars] + "\n\n"
+def _recent_operation_hints(recent_turns: Sequence[TurnRecord]) -> tuple[str, ...]:
+    ops: list[str] = []
+    for turn in recent_turns[-MAX_RECENT_TURNS:]:
+        if turn.compiled_source:
+            ops.append(turn.compiled_source)
+        elif turn.user_input:
+            ops.append(turn.user_input)
+    return tuple(ops)
+
+
+def build_budgeted_catalog_context(
+    processor: Processor,
+    text: str = "",
+    *,
+    prior_fragments: Sequence[str] = (),
+    recent_turns: Sequence[TurnRecord] = (),
+    token_budget: int = DEFAULT_CATALOG_TOKEN_BUDGET,
+) -> ContextSlice:
+    """Build a token-budgeted, non-truncating hierarchical dictionary slice for the model prompt."""
+    loaded = tuple(processor.workspace.modules.keys())
+    explicit = tuple(_mentioned_unloaded_modules(processor, text))
+    ctx = DiscoveryContext(
+        query=text,
+        explicit_names=explicit,
+        workspace_types=processor.active_workspace_types(),
+        active_goals=tuple(prior_fragments),
+        loaded_modules=loaded,
+        recent_operations=_recent_operation_hints(recent_turns),
+        exclude_loaded=True,
+    )
+    mgr = ContextBudgetManager(processor.dictionary_index)
+    cslice = mgr.pack(ctx, token_budget=token_budget, max_level2=3, max_level1=40)
+    processor._last_context_slice = cslice
+    return cslice
+
+
+def _format_catalog_block(
+    processor: Processor,
+    *,
+    query: str = "",
+    prior_fragments: Sequence[str] = (),
+    recent_turns: Sequence[TurnRecord] = (),
+    token_budget: int = DEFAULT_CATALOG_TOKEN_BUDGET,
+) -> str:
+    """Hierarchical, token-budgeted available dictionary block (never truncates mid-entry)."""
+    cslice = build_budgeted_catalog_context(
+        processor,
+        query,
+        prior_fragments=prior_fragments,
+        recent_turns=recent_turns,
+        token_budget=token_budget,
+    )
+    return cslice.rendered
 
 
 def _newly_imported_modules(processor: Processor, source: str) -> list[str]:
@@ -316,10 +361,17 @@ def _build_prompt(
 
     schema_block = _format_schema_block(processor)
     values_block = _active_value_summary(processor)
-    catalog_block = _format_catalog_block(processor)
+    catalog_block = _format_catalog_block(
+        processor,
+        query=text,
+        prior_fragments=prior_fragments,
+        recent_turns=recent_turns,
+    )
     mentioned = _mentioned_unloaded_modules(processor, text)
     referenced_schema = ""
     if mentioned:
+        # Level 2 signatures are packed cleanly inside catalog_block; include full projected
+        # schema only when explicitly referenced dictionaries need extra signature detail.
         projected = _project_unloaded_schemas(processor, mentioned, max_chars=1800)
         if projected:
             referenced_schema = (

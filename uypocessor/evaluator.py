@@ -18,6 +18,7 @@ import json
 import math
 import string
 import sys
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +32,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from uypocessor.constraint_solver import problem_from_uypo, result_to_uypo_record, solve_constraints
+from uypocessor.invariant_engine import InvariantEngine, InvariantRule, violation_to_stall
 from uypocessor.relation_resolver import RelationResolver, Resolution
 from uypocessor.uypo_parser import (
     ASTNode,
@@ -142,9 +145,10 @@ class UypoStall:
     # Host-only. Keep the v6 value, equality and serialized stall unchanged.
     resolution: Resolution | None = field(default=None, repr=False, compare=False)
     discovery: Discovery | None = field(default=None, repr=False, compare=False)
+    violation: Any = field(default=None, repr=False, compare=False)
 
     def to_plain(self) -> dict[str, Any]:
-        return {
+        out = {
             "__uypo__": "Stall",
             "record_id": self.record_id,
             "reason": self.reason,
@@ -152,6 +156,9 @@ class UypoStall:
             "detail": self.detail,
             "resume_hint": self.resume_hint,
         }
+        if self.violation is not None:
+            out["violation"] = self.violation.to_dict()
+        return out
 
 
 @dataclass
@@ -511,6 +518,7 @@ class WorkspaceState:
     productive_stalls: list[UypoProductiveStall] = field(default_factory=list)
     proposals: list[UypoSemanticProposal] = field(default_factory=list)
     host: HostBridge = field(default_factory=HostBridge)
+    invariant_engine: InvariantEngine = field(default_factory=InvariantEngine)
     event_sink: Callable[[str, dict[str, Any]], None] | None = None
 
     def emit_event(self, event_type: str, payload: dict[str, Any]) -> None:
@@ -747,6 +755,9 @@ class UypoEvaluator:
         self._frame_depth: int = 0
         self._frame_seq: int = 0
         self._in_transaction: bool = False
+        self._tx_depth: int = 0
+        self._checking_invariants: bool = False
+        self._top_level_rollback: Callable[[], None] | None = None
         self._effect_stack: list[tuple[str, int]] = [("Write", 0)]
         self._current_module_name: str = "__workspace__"
         self._builtins: dict[str, Any] = self._build_builtins()
@@ -793,6 +804,23 @@ class UypoEvaluator:
         self._current_module_name = module_name
         last_val: Any = None
         active_dict_module: UypoModule | None = None
+
+        inv_engine = self.workspace.invariant_engine
+        manage_top_invariants = (
+            module_name == "__workspace__"
+            and env is None
+            and self._tx_depth == 0
+            and not self._checking_invariants
+        )
+        top_rollback: Callable[[], None] | None = None
+        top_baselines: dict[str, Any] | None = None
+        prev_top_rb = self._top_level_rollback
+        if manage_top_invariants:
+            if inv_engine.has_commit_rules():
+                top_rollback = self._begin_atomic_snapshot(target_env)
+            top_baselines = inv_engine.push_baselines(self)
+            self._top_level_rollback = top_rollback
+
         try:
             for stmt in program.statements:
                 if isinstance(stmt, DictionaryDecl):
@@ -808,15 +836,44 @@ class UypoEvaluator:
                     continue
                 last_val = self._eval_stmt(stmt, target_env)
                 if isinstance(last_val, UypoStall) and not isinstance(stmt, (BindStmt, AssignStmt)):
+                    if manage_top_invariants and self._top_level_rollback is not None:
+                        self._top_level_rollback()
                     return last_val
+            if manage_top_invariants and inv_engine.has_commit_rules():
+                violations = inv_engine.check_commit_invariants(
+                    self, baselines=top_baselines, operation="Program_Commit"
+                )
+                if violations:
+                    if self._top_level_rollback is not None:
+                        self._top_level_rollback()
+                    stall = violation_to_stall(violations[0])
+                    self.workspace.stalls.append(stall)
+                    return stall
         except _StallSignal as sig:
+            if manage_top_invariants and self._top_level_rollback is not None:
+                self._top_level_rollback()
             self.workspace.stalls.append(sig.stall)
             return sig.stall
         except _ReturnSignal as sig:
+            if manage_top_invariants and inv_engine.has_commit_rules() and not isinstance(sig.value, UypoStall):
+                violations = inv_engine.check_commit_invariants(
+                    self, baselines=top_baselines, operation="Program_Commit"
+                )
+                if violations:
+                    if self._top_level_rollback is not None:
+                        self._top_level_rollback()
+                    stall = violation_to_stall(violations[0])
+                    self.workspace.stalls.append(stall)
+                    return stall
             return sig.value
         except (_BreakSignal, _SkipSignal):
+            if manage_top_invariants and self._top_level_rollback is not None:
+                self._top_level_rollback()
             return UypoStall("Invalid_Control_Flow", "Evaluator", "Break and Skip require a loop.")
         finally:
+            if manage_top_invariants:
+                inv_engine.pop_baselines()
+                self._top_level_rollback = prev_top_rb
             self._current_module_name = prev_mod
         return last_val
 
@@ -1653,7 +1710,8 @@ class UypoEvaluator:
                     return True
         return False
 
-    def _eval_transaction(self, node: TransactionExpr, env: Env) -> Any:
+    def _begin_atomic_snapshot(self, env: Env | None = None) -> Callable[[], None]:
+        """Capture full workspace + lexical env + invariant registry snapshot and return a rollback closure."""
         env_snapshot: dict[Env, dict[str, Any]] = {}
         sketch_snapshot: dict[int, tuple[UypoSketch, dict[str, Any]]] = {}
         seen_handles: set[int] = set()
@@ -1690,9 +1748,7 @@ class UypoEvaluator:
         snapshots = self.workspace.snapshots.copy()
         proposal_count = len(self.workspace.proposals)
         open_count = len(self.workspace.productive_stalls)
-
-        prev_tx = self._in_transaction
-        self._in_transaction = True
+        inv_snapshot = self.workspace.invariant_engine.snapshot()
 
         def _rollback() -> None:
             self.workspace.modules.clear()
@@ -1717,12 +1773,33 @@ class UypoEvaluator:
                 sk.fields = saved_fields
             for scope, saved_bindings in env_snapshot.items():
                 scope.bindings = saved_bindings
+            self.workspace.invariant_engine.restore(inv_snapshot)
+
+        return _rollback
+
+    def _eval_transaction(self, node: TransactionExpr, env: Env) -> Any:
+        _rollback = self._begin_atomic_snapshot(env)
+        inv_engine = self.workspace.invariant_engine
+        tx_baselines = inv_engine.push_baselines(self) if not self._checking_invariants else {}
+
+        prev_tx = self._in_transaction
+        self._in_transaction = True
+        self._tx_depth += 1
 
         try:
             res = self._eval_block(node.body, env, new_scope=True)
             if isinstance(res, UypoStall):
                 _rollback()
                 return res
+            if inv_engine.has_commit_rules() and not self._checking_invariants:
+                violations = inv_engine.check_commit_invariants(
+                    self, baselines=tx_baselines, operation="Transaction"
+                )
+                if violations:
+                    _rollback()
+                    stall = violation_to_stall(violations[0])
+                    self.workspace.stalls.append(stall)
+                    raise _StallSignal(stall)
             return res
         except _StallSignal as sig:
             _rollback()
@@ -1731,8 +1808,20 @@ class UypoEvaluator:
         except _ReturnSignal as ret:
             if isinstance(ret.value, UypoStall):
                 _rollback()
+            elif inv_engine.has_commit_rules() and not self._checking_invariants:
+                violations = inv_engine.check_commit_invariants(
+                    self, baselines=tx_baselines, operation="Transaction"
+                )
+                if violations:
+                    _rollback()
+                    stall = violation_to_stall(violations[0])
+                    self.workspace.stalls.append(stall)
+                    raise _StallSignal(stall)
             raise
         finally:
+            if not self._checking_invariants:
+                inv_engine.pop_baselines()
+            self._tx_depth -= 1
             self._in_transaction = prev_tx
 
     def _eval_binary(self, node: BinaryOp, env: Env) -> Any:
@@ -2012,7 +2101,25 @@ class UypoEvaluator:
                 return BoundMethod(target, attr)
 
         if isinstance(target, WorkspaceState):
-            if attr in ("Stalls", "Productive_Stalls", "Bindings", "Instances", "Inspect"):
+            if attr in (
+                "Stalls",
+                "Productive_Stalls",
+                "Bindings",
+                "Instances",
+                "Inspect",
+                "Invariants",
+                "Check_Invariants",
+                "Lock_Invariants",
+                "Remove_Invariant",
+                "Add_Invariant",
+                "Add_Conservation",
+                "Add_Precondition",
+                "Add_Postcondition",
+                "Add_Relational",
+                "Add_Temporal",
+                "Add_Uncertain",
+                "Solve_Constraints",
+            ):
                 return BoundMethod(target, attr)
 
         if isinstance(target, UypoLogic) and attr == "Run":
@@ -2281,12 +2388,32 @@ class UypoEvaluator:
         prev_mod = self._current_module_name
         self._current_module_name = fdef.module_name
         previous_resolver = self.resolver
+        inv_engine = self.workspace.invariant_engine
+        op_names = (fdef.qualified_name, fdef.name)
+        post_rollback: Callable[[], None] | None = None
         try:
             self.resolver = previous_resolver.within(self.workspace.modules.get(fdef.module_name), fdef.decl.modifiers)
             self._bind_params(fdef.decl.params, pos, named, fdef.env, call_env, fdef.qualified_name)
-            return self._eval_block(fdef.decl.body, call_env, new_scope=False)
-        except _ReturnSignal as sig:
-            return sig.value
+            if not self._checking_invariants:
+                pre_viol = inv_engine.check_preconditions(
+                    self, op_names, pos_args=pos, named_args=named, bound_params=call_env.bindings,
+                )
+                if pre_viol is not None:
+                    raise _StallSignal(violation_to_stall(pre_viol))
+                if inv_engine.matching_operation_rules("Postcondition", op_names):
+                    post_rollback = self._begin_atomic_snapshot(call_env)
+            try:
+                res = self._eval_block(fdef.decl.body, call_env, new_scope=False)
+            except _ReturnSignal as sig:
+                res = sig.value
+            if post_rollback is not None and not isinstance(res, UypoStall):
+                post_viol = inv_engine.check_postconditions(
+                    self, op_names, result=res, pos_args=pos, named_args=named, bound_params=call_env.bindings,
+                )
+                if post_viol is not None:
+                    post_rollback()
+                    raise _StallSignal(violation_to_stall(post_viol))
+            return res
         finally:
             self.resolver = previous_resolver
             self._current_module_name = prev_mod
@@ -2300,19 +2427,79 @@ class UypoEvaluator:
         named: dict[str, Any],
     ) -> Any:
         qual = f"{rdef.target_type}.{rdef.name}"
+        short_qual = f"{rdef.target_type.rsplit('.', 1)[-1]}.{rdef.name}"
+        op_names = (qual, short_qual, rdef.name)
         self._push_effect_frame(rdef.effects, rdef.external_caps, qual)
         call_env = Env(parent=rdef.env, label=f"rel:{qual}", frame_depth=self._current_frame_id())
         call_env.declare("Self", receiver)
         prev_mod = self._current_module_name
         self._current_module_name = rdef.module_name
         previous_resolver = self.resolver
+        inst_key = getattr(rdef, "_installed_relation_key", None)
+        usage_cb = getattr(self, "on_relation_used", None) if inst_key is not None else None
+        t0 = time.perf_counter() if usage_cb is not None else 0.0
+        steps0 = self._steps if usage_cb is not None else 0
+        call_ok = True
+        call_err: str | None = None
+        inv_engine = self.workspace.invariant_engine
+        post_rollback: Callable[[], None] | None = None
+        before_fields: dict[str, Any] | None = None
         try:
             self.resolver = previous_resolver.within(self.workspace.modules.get(rdef.module_name), rdef.decl.modifiers)
             self._bind_params(rdef.decl.params, pos, named, rdef.env, call_env, qual)
-            return self._eval_block(rdef.decl.body, call_env, new_scope=False)
-        except _ReturnSignal as sig:
-            return sig.value
+            if not self._checking_invariants:
+                pre_viol = inv_engine.check_preconditions(
+                    self, op_names, receiver=receiver, pos_args=pos, named_args=named, bound_params=call_env.bindings,
+                )
+                if pre_viol is not None:
+                    raise _StallSignal(violation_to_stall(pre_viol))
+                if inv_engine.matching_operation_rules("Postcondition", op_names):
+                    post_rollback = self._begin_atomic_snapshot(call_env)
+                    if isinstance(receiver, UypoInstance):
+                        before_fields = {k: _snapshot_encode(v) for k, v in receiver.fields.items()}
+            try:
+                res = self._eval_block(rdef.decl.body, call_env, new_scope=False)
+            except _ReturnSignal as sig:
+                res = sig.value
+            if post_rollback is not None and not isinstance(res, UypoStall):
+                post_viol = inv_engine.check_postconditions(
+                    self,
+                    op_names,
+                    receiver=receiver,
+                    before_fields=before_fields,
+                    result=res,
+                    pos_args=pos,
+                    named_args=named,
+                    bound_params=call_env.bindings,
+                )
+                if post_viol is not None:
+                    post_rollback()
+                    raise _StallSignal(violation_to_stall(post_viol))
+            if isinstance(res, UypoStall):
+                call_ok = False
+                call_err = res.reason
+            return res
+        except _StallSignal as sig:
+            call_ok = False
+            call_err = sig.stall.reason
+            raise
+        except Exception as exc:
+            call_ok = False
+            call_err = type(exc).__name__
+            raise
         finally:
+            if usage_cb is not None:
+                try:
+                    usage_cb(
+                        inst_key,
+                        int(getattr(rdef, "_installed_version", 1)),
+                        ok=call_ok,
+                        steps=max(0, self._steps - steps0),
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                        error=call_err,
+                    )
+                except Exception:
+                    pass
             self.resolver = previous_resolver
             self._current_module_name = prev_mod
             self._pop_effect_frame()
@@ -2452,7 +2639,7 @@ class UypoEvaluator:
         if isinstance(recv, HostBridge):
             return self._call_host_method(recv, name, pos, named)
         if isinstance(recv, WorkspaceState):
-            return self._call_workspace_method(recv, name)
+            return self._call_workspace_method(recv, name, pos, named)
         if isinstance(recv, (UypoStall, UypoProductiveStall)) and name == "Inspect":
             return UypoRecord(recv.to_plain())
         if isinstance(recv, UypoLogic) and name == "Run":
@@ -2855,7 +3042,30 @@ class UypoEvaluator:
             return datetime.datetime.now(datetime.timezone.utc).isoformat()
         raise _StallSignal(UypoStall("Unknown_Method", "Host", f"Host has no method '{name}'."))
 
-    def _call_workspace_method(self, ws: WorkspaceState, name: str) -> Any:
+    def _register_workspace_rule(self, rule: InvariantRule) -> UypoRecord:
+        self._check_effect_writable(0, f"Workspace invariant '{rule.name}'")
+        inv = self.workspace.invariant_engine
+        # If invariants are first registered mid-program at top level, capture a clean pre-registration snapshot
+        if self._tx_depth == 0 and self._top_level_rollback is None:
+            self._top_level_rollback = self._begin_atomic_snapshot(self.workspace.root_env)
+        try:
+            inv.register(rule)
+        except (PermissionError, ValueError) as exc:
+            raise _StallSignal(
+                UypoStall("Invariant_Tampering_Forbidden", "Workspace", str(exc))
+            ) from exc
+        inv.record_registration_baseline(self, rule)
+        return UypoRecord(rule.to_summary())
+
+    def _call_workspace_method(
+        self,
+        ws: WorkspaceState,
+        name: str,
+        pos: list[Any] | None = None,
+        named: dict[str, Any] | None = None,
+    ) -> Any:
+        pos = list(pos or ())
+        named = dict(named or {})
         if name == "Stalls":
             return list(ws.stalls)
         if name == "Productive_Stalls":
@@ -2864,6 +3074,202 @@ class UypoEvaluator:
             return UypoRecord({k: self._value_type_name(v) for k, v in ws.root_env.bindings.items()})
         if name == "Instances":
             return list(ws.instances.values())
+        if name == "Invariants":
+            return [UypoRecord(r.to_summary()) for r in ws.invariant_engine.rules()]
+        if name == "Check_Invariants":
+            viols = ws.invariant_engine.check_commit_invariants(self, operation="Manual_Check")
+            return UypoRecord({
+                "Passed": len(viols) == 0,
+                "Checked_Count": len([r for r in ws.invariant_engine.rules() if r.enabled and r.kind not in ("Precondition", "Postcondition")]),
+                "Violations": [UypoRecord(v.to_dict()) for v in viols],
+            })
+        if name == "Lock_Invariants":
+            self._check_effect_writable(0, "Workspace.Lock_Invariants")
+            ws.invariant_engine.lock()
+            return True
+        if name == "Remove_Invariant":
+            self._check_effect_writable(0, "Workspace.Remove_Invariant")
+            rname = str(named.get("Name", pos[0] if pos else ""))
+            try:
+                return ws.invariant_engine.remove(rname)
+            except PermissionError as exc:
+                raise _StallSignal(UypoStall("Invariant_Tampering_Forbidden", "Workspace", str(exc))) from exc
+        if name == "Add_Invariant":
+            rname = str(named.get("Name", pos[0] if len(pos) > 0 else "")).strip()
+            check = named.get("Check", pos[1] if len(pos) > 1 else None)
+            if not rname or check is None:
+                raise _StallSignal(UypoStall("Invalid_Arguments", "Workspace.Add_Invariant", "Requires Name and Check."))
+            scope_raw = named.get("Scope", named.get("Scope_Type"))
+            scope_type = (
+                scope_raw.path_str if isinstance(scope_raw, UypoReference)
+                else (scope_raw.qualified_name if isinstance(scope_raw, StructureDef) else (str(scope_raw) if scope_raw else None))
+            )
+            rule = InvariantRule(
+                name=rname,
+                kind="Invariant",
+                check=check,
+                scope_type=scope_type,
+                expected=str(named.get("Expected", f"Invariant '{rname}' must hold")),
+                description=str(named.get("Description", "")),
+                protected=bool(named.get("Protected", True)),
+            )
+            return self._register_workspace_rule(rule)
+        if name == "Add_Conservation":
+            rname = str(named.get("Name", pos[0] if len(pos) > 0 else "")).strip()
+            if not rname:
+                raise _StallSignal(UypoStall("Invalid_Arguments", "Workspace.Add_Conservation", "Requires Name."))
+            scope_raw = named.get("Scope", named.get("Scope_Type"))
+            scope_type = (
+                scope_raw.path_str if isinstance(scope_raw, UypoReference)
+                else (scope_raw.qualified_name if isinstance(scope_raw, StructureDef) else (str(scope_raw) if scope_raw else None))
+            )
+            mode = str(named.get("Mode", "Preserve"))
+            target = named.get("Target")
+            rule = InvariantRule(
+                name=rname,
+                kind="Conservation",
+                scope_type=scope_type,
+                field_name=str(named["Field"]) if named.get("Field") else (str(named["Field_Name"]) if named.get("Field_Name") else None),
+                measure=named.get("Measure"),
+                conservation_mode=mode,
+                target=float(target) if target is not None else None,
+                tolerance=float(named.get("Tolerance", 0.0)),
+                filter_fn=named.get("Filter"),
+                expected=str(named.get("Expected", f"Conservation '{rname}' ({mode})")),
+                description=str(named.get("Description", "")),
+                protected=bool(named.get("Protected", True)),
+            )
+            return self._register_workspace_rule(rule)
+        if name == "Add_Precondition":
+            rname = str(named.get("Name", pos[0] if len(pos) > 0 else "")).strip()
+            op = str(named.get("Operation", pos[1] if len(pos) > 1 else "")).strip()
+            check = named.get("Check", pos[2] if len(pos) > 2 else None)
+            if not rname or not op or check is None:
+                raise _StallSignal(UypoStall("Invalid_Arguments", "Workspace.Add_Precondition", "Requires Name, Operation, and Check."))
+            rule = InvariantRule(
+                name=rname,
+                kind="Precondition",
+                operation=op,
+                check=check,
+                expected=str(named.get("Expected", f"Precondition '{rname}' on {op}")),
+                description=str(named.get("Description", "")),
+                protected=bool(named.get("Protected", True)),
+            )
+            return self._register_workspace_rule(rule)
+        if name == "Add_Postcondition":
+            rname = str(named.get("Name", pos[0] if len(pos) > 0 else "")).strip()
+            op = str(named.get("Operation", pos[1] if len(pos) > 1 else "")).strip()
+            check = named.get("Check", pos[2] if len(pos) > 2 else None)
+            if not rname or not op or check is None:
+                raise _StallSignal(UypoStall("Invalid_Arguments", "Workspace.Add_Postcondition", "Requires Name, Operation, and Check."))
+            rule = InvariantRule(
+                name=rname,
+                kind="Postcondition",
+                operation=op,
+                check=check,
+                expected=str(named.get("Expected", f"Postcondition '{rname}' on {op}")),
+                description=str(named.get("Description", "")),
+                protected=bool(named.get("Protected", True)),
+            )
+            return self._register_workspace_rule(rule)
+        if name == "Add_Relational":
+            rname = str(named.get("Name", pos[0] if len(pos) > 0 else "")).strip()
+            check = named.get("Check", pos[1] if len(pos) > 1 else None)
+            if not rname or check is None:
+                raise _StallSignal(UypoStall("Invalid_Arguments", "Workspace.Add_Relational", "Requires Name and Check."))
+            raw_scopes = named.get("Scopes", named.get("Scope_Types", [])) or []
+            scopes: list[str] = []
+            for s in raw_scopes:
+                if isinstance(s, UypoReference):
+                    scopes.append(s.path_str)
+                elif isinstance(s, StructureDef):
+                    scopes.append(s.qualified_name)
+                else:
+                    scopes.append(str(s))
+            rule = InvariantRule(
+                name=rname,
+                kind="Relational",
+                check=check,
+                scope_types=tuple(scopes),
+                expected=str(named.get("Expected", f"Relational constraint '{rname}'")),
+                description=str(named.get("Description", "")),
+                protected=bool(named.get("Protected", True)),
+            )
+            return self._register_workspace_rule(rule)
+        if name == "Add_Temporal":
+            rname = str(named.get("Name", pos[0] if len(pos) > 0 else "")).strip()
+            if not rname:
+                raise _StallSignal(UypoStall("Invalid_Arguments", "Workspace.Add_Temporal", "Requires Name."))
+            scope_raw = named.get("Scope", named.get("Scope_Type"))
+            scope_type = (
+                scope_raw.path_str if isinstance(scope_raw, UypoReference)
+                else (scope_raw.qualified_name if isinstance(scope_raw, StructureDef) else (str(scope_raw) if scope_raw else None))
+            )
+            raw_prec = named.get("Precedence", []) or []
+            prec_tuples: list[tuple[Any, ...]] = []
+            for item in raw_prec:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    prec_tuples.append(tuple(item))
+                elif isinstance(item, UypoRecord):
+                    prec_tuples.append((
+                        item.fields.get("Before"),
+                        item.fields.get("After"),
+                        float(item.fields.get("Min_Gap", 0.0)),
+                    ))
+            rule = InvariantRule(
+                name=rname,
+                kind="Temporal",
+                scope_type=scope_type,
+                check=named.get("Check"),
+                id_field=str(named.get("ID_Field", "Task_ID")),
+                start_field=str(named.get("Start_Field", "Start")),
+                end_field=str(named.get("End_Field", "End")),
+                duration_field=str(named["Duration_Field"]) if named.get("Duration_Field") else None,
+                deadline_field=str(named["Deadline_Field"]) if named.get("Deadline_Field") else None,
+                clock_field=str(named["Clock_Field"]) if named.get("Clock_Field") else None,
+                resource_field=str(named["Resource_Field"]) if named.get("Resource_Field") else None,
+                precedence=tuple(prec_tuples),
+                no_overlap=bool(named.get("No_Overlap", False)),
+                expected=str(named.get("Expected", f"Temporal constraint '{rname}'")),
+                description=str(named.get("Description", "")),
+                protected=bool(named.get("Protected", True)),
+            )
+            return self._register_workspace_rule(rule)
+        if name == "Add_Uncertain":
+            rname = str(named.get("Name", pos[0] if len(pos) > 0 else "")).strip()
+            if not rname:
+                raise _StallSignal(UypoStall("Invalid_Arguments", "Workspace.Add_Uncertain", "Requires Name."))
+            scope_raw = named.get("Scope", named.get("Scope_Type"))
+            scope_type = (
+                scope_raw.path_str if isinstance(scope_raw, UypoReference)
+                else (scope_raw.qualified_name if isinstance(scope_raw, StructureDef) else (str(scope_raw) if scope_raw else None))
+            )
+            rule = InvariantRule(
+                name=rname,
+                kind="Uncertain",
+                scope_type=scope_type,
+                check=named.get("Check"),
+                left_expr=named.get("Left"),
+                right_expr=named.get("Right"),
+                operator=str(named.get("Operator", ">=")),
+                uncertain_mode=str(named.get("Mode", "Must_Hold")),
+                margin=float(named.get("Margin", 0.0)),
+                expected=str(named.get("Expected", f"Uncertain constraint '{rname}'")),
+                description=str(named.get("Description", "")),
+                protected=bool(named.get("Protected", True)),
+            )
+            return self._register_workspace_rule(rule)
+        if name == "Solve_Constraints":
+            prob_obj = named.get("Problem", pos[0] if pos else None)
+            if prob_obj is None:
+                raise _StallSignal(UypoStall("Invalid_Arguments", "Workspace.Solve_Constraints", "Requires Problem."))
+            backend = str(named.get("Backend", pos[1] if len(pos) > 1 else "deterministic"))
+            try:
+                spec = problem_from_uypo(prob_obj)
+                solved = solve_constraints(spec, backend=backend)
+                return result_to_uypo_record(solved)
+            except ValueError as exc:
+                raise _StallSignal(UypoStall("Constraint_Solver_Error", "Workspace.Solve_Constraints", str(exc))) from exc
         if name == "Inspect":
             return UypoRecord({
                 "Bindings": UypoRecord(dict(ws.root_env.bindings)),
@@ -2871,6 +3277,7 @@ class UypoEvaluator:
                 "Instance_Count": len(ws.instances),
                 "Snapshot_Count": len(ws.snapshots),
                 "Productive_Stall_Count": len(ws.productive_stalls),
+                "Invariant_Count": len(ws.invariant_engine.rules()),
             })
         raise _StallSignal(UypoStall("Unknown_Method", "Workspace", f"Workspace has no method '{name}'."))
 

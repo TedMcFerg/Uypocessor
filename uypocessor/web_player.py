@@ -1,10 +1,18 @@
 """Reusable HTML world renderer and local web player for Uypocode manifest worlds.
 
-Run any Animals / Uypocode 6.0 manifest world in a browser with zero external
-web dependencies::
+Supports two browser UI backends:
+1. ``classic`` (default): zero-dependency stdlib web player for Animals /
+   Uypocode 6.0 manifest worlds::
 
-    python -m uypocessor.web_player E:\\Projects\\Animals-feature-uypocode-farm\\World_Manifest.json --save haven.db
-    python -m uypocessor.web_player --resume haven.db --port 8765
+       python -m uypocessor.web_player ../Programs/Animals-feature-uypocode-farm/World_Manifest.json --save haven.db
+       python -m uypocessor.web_player --resume haven.db --port 8765
+
+2. ``uyportal``: launches Uyportal's full split-pane Uypocessor Studio & Live
+   Observatory (FastAPI + SSE) for any Uypo, manifest app, world, kernel, or
+   dictionary catalog::
+
+       python -m uypocessor.web_player --ui uyportal --offline
+       python -m uypocessor.web_player uypos/mission_planner.uypo --uyportal --offline
 
 The type-dispatched ``render_uypo_value()`` helper also serves as a reusable
 building block for rendering arbitrary Uypocode structures (such as Labyrinth /
@@ -17,12 +25,17 @@ from dataclasses import dataclass, field
 import html
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import json
+import os
 from pathlib import Path
+import socket
 import sys
 import threading
+import time
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlencode, urlparse
+import webbrowser
 
 from .animals_adapter import ManifestSession, open_world
 
@@ -813,31 +826,245 @@ def create_server(
     return ThreadingHTTPServer((host, port), make_handler(app))
 
 
+# ----------------------------------------------------------------------
+# Second UI Option: Uyportal Uypocessor Studio & Live Observatory
+# ----------------------------------------------------------------------
+
+
+def resolve_uyportal_dir(explicit: Path | str | None = None) -> Path | None:
+    """Locate the sibling Uyportal inner package directory (containing portal/server.py)."""
+    pkg_home = Path(__file__).resolve().parents[1]
+    candidates: list[Path] = []
+    if explicit is not None and str(explicit).strip():
+        p = Path(explicit).expanduser().resolve()
+        candidates.extend([p, p / "uyportal"])
+    env_dir = os.environ.get("UYPORTAL_DIR", "").strip()
+    if env_dir:
+        p = Path(env_dir).expanduser().resolve()
+        candidates.extend([p, p / "uyportal"])
+
+    for base in (pkg_home.parent, pkg_home):
+        candidates.extend([
+            (base / "Uyportal" / "uyportal").resolve(),
+            (base / "uyportal").resolve(),
+            (base / "Uyportal").resolve(),
+        ])
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if (cand / "portal" / "server.py").is_file():
+            return cand
+    return None
+
+
+def create_uyportal_app(
+    *,
+    uyportal_dir: Path | str | None = None,
+    home_dir: Path | str | None = None,
+    target: Path | str | None = None,
+    workspace: Path | str | None = None,
+    kernel_name: str | None = None,
+    provider_name: str | None = None,
+    model: str | None = None,
+    offline: bool = False,
+) -> Any:
+    """Build the FastAPI ASGI app for Uyportal's Uypocessor Studio mode."""
+    missing = [pkg for pkg in ("fastapi", "uvicorn") if importlib.util.find_spec(pkg) is None]
+    if missing:
+        raise RuntimeError(
+            f"Uyportal web UI requires: {', '.join(missing)}. "
+            f"Install with: pip install {' '.join(missing)}"
+        )
+    portal_root = resolve_uyportal_dir(uyportal_dir)
+    if portal_root is None:
+        raise RuntimeError(
+            "Could not locate Uyportal (expected sibling Uyportal/uyportal/portal/server.py). "
+            "Pass --uyportal-dir PATH or set UYPORTAL_DIR."
+        )
+
+    portal_str = str(portal_root)
+    if portal_str not in sys.path:
+        sys.path.insert(0, portal_str)
+
+    from portal.server import PortalConfig, create_app  # type: ignore[import-not-found]
+
+    resolved_home = Path(home_dir).expanduser().resolve() if home_dir else Path(__file__).resolve().parents[1]
+    resolved_ws = Path(workspace).expanduser().resolve() if workspace else None
+
+    target_arg: str | Path | None = None
+    if target is not None and str(target).strip():
+        cand = Path(target).expanduser()
+        target_arg = cand.resolve() if cand.exists() else str(target).strip()
+
+    cfg = PortalConfig(
+        model=model or "ornith-1.5:9b",
+        offline=bool(offline or (provider_name or "").strip().lower() == "none"),
+        uypocessor_home=resolved_home,
+        uypocessor_target=target_arg,
+        uypocessor_kernel=kernel_name,
+        uypocessor_workspace=resolved_ws,
+        uypocessor_provider=provider_name,
+        uypocessor_only=True,
+    )
+    return create_app(cfg)
+
+
+def _open_browser_when_ready(host: str, port: int, *, timeout_sec: float = 15.0) -> None:
+    connect_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    url = f"http://{connect_host}:{port}/"
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((connect_host, port), timeout=0.5):
+                webbrowser.open(url)
+                return
+        except OSError:
+            time.sleep(0.25)
+
+
+def run_uyportal_ui(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    open_browser: bool = False,
+    uyportal_dir: Path | str | None = None,
+    home_dir: Path | str | None = None,
+    target: Path | str | None = None,
+    workspace: Path | str | None = None,
+    kernel_name: str | None = None,
+    provider_name: str | None = None,
+    model: str | None = None,
+    offline: bool = False,
+) -> int:
+    """Launch Uyportal's Uypocessor Studio webpage via Uvicorn."""
+    app = create_uyportal_app(
+        uyportal_dir=uyportal_dir,
+        home_dir=home_dir,
+        target=target,
+        workspace=workspace,
+        kernel_name=kernel_name,
+        provider_name=provider_name,
+        model=model,
+        offline=offline,
+    )
+    import uvicorn  # type: ignore[import-not-found]
+
+    display_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    print(f"Uypocessor (Uyportal Observatory UI) running at http://{display_host}:{port}/")
+    print("Press Ctrl+C to stop.")
+    if open_browser:
+        threading.Thread(
+            target=_open_browser_when_ready,
+            args=(host, port),
+            daemon=True,
+        ).start()
+    uvicorn.run(app, host=host, port=port, reload=False, log_level="info")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Play a Uypocode manifest world in your browser.")
-    parser.add_argument("world", nargs="?", type=Path, help="Path to World_Manifest.json or a .uypo world file")
+    parser = argparse.ArgumentParser(
+        description="Run Uypocessor or a Uypocode manifest world in your browser."
+    )
+    parser.add_argument(
+        "world",
+        nargs="?",
+        help="Path to World_Manifest.json, app_manifest.json, a .uypo file, or a Uypo id",
+    )
+    parser.add_argument(
+        "--ui",
+        choices=("classic", "uyportal"),
+        default="classic",
+        help="Web UI backend: 'classic' (zero-dep manifest player) or 'uyportal' (full Uypocessor Observatory).",
+    )
+    parser.add_argument(
+        "--uyportal",
+        action="store_true",
+        help="Shortcut for --ui uyportal (launch Uyportal's Uypocessor Studio & Live Observatory).",
+    )
+    parser.add_argument(
+        "--uyportal-dir",
+        type=Path,
+        help="Explicit path to the Uyportal repository (or inner uyportal/ directory).",
+    )
+    parser.add_argument(
+        "--home",
+        type=Path,
+        help="Uypocessor kernel home directory (used with --ui uyportal).",
+    )
+    parser.add_argument(
+        "--kernel",
+        help="Initial kernel profile for --ui uyportal (e.g. general, strict, world, builder, inquiry).",
+    )
+    parser.add_argument(
+        "--provider",
+        help="LLM provider override for --ui uyportal (ollama, openai, gemini, anthropic, none).",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Run deterministically without Ollama (for --ui uyportal).",
+    )
+    parser.add_argument(
+        "--open",
+        dest="open_browser",
+        action="store_true",
+        help="Automatically open the browser tab once the server is listening.",
+    )
     saves = parser.add_mutually_exclusive_group()
-    saves.add_argument("--save", type=Path, help="Create a new SQLite save file")
-    saves.add_argument("--resume", type=Path, help="Resume an existing SQLite save file")
+    saves.add_argument("--save", type=Path, help="Create or use a SQLite save/workspace file")
+    saves.add_argument("--resume", type=Path, help="Resume an existing SQLite save/workspace file")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
-    parser.add_argument("--model", help="Optional local Ollama model for /build")
+    parser.add_argument("--model", help="Optional LLM model (Ollama for /build or Uyportal Studio)")
     parser.add_argument("--threshold", type=float, default=0.8, help="Construction confidence threshold")
     args = parser.parse_args(argv)
 
-    if (args.world is None) == (args.resume is None):
-        parser.error("Provide a world path for a new game, or --resume SAVE.")
+    ui_mode = "uyportal" if args.uyportal else args.ui
     if not 0.0 <= args.threshold <= 1.0:
         parser.error("--threshold must be between 0.0 and 1.0.")
 
     save = args.resume or args.save
+
+    if ui_mode == "uyportal":
+        try:
+            return run_uyportal_ui(
+                host=args.host,
+                port=args.port,
+                open_browser=args.open_browser,
+                uyportal_dir=args.uyportal_dir,
+                home_dir=args.home,
+                target=args.world,
+                workspace=save,
+                kernel_name=args.kernel,
+                provider_name=args.provider,
+                model=args.model,
+                offline=args.offline,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"Cannot start Uyportal web UI: {exc}", file=sys.stderr)
+            return 1
+
+    if (args.world is None) == (args.resume is None):
+        parser.error("Provide a world path for a new game, or --resume SAVE (or use --ui uyportal).")
+
+    world_path = Path(args.world) if args.world is not None else None
     try:
-        with open_world(args.world, save, model=args.model, threshold=args.threshold) as session:
+        with open_world(world_path, save, model=args.model, threshold=args.threshold) as session:
             app = WebPlayerApp(session)
             server = create_server(app, host=args.host, port=args.port)
             actual_host, actual_port = server.server_address[:2]
             print(f"Uypocessor Web Player running at http://{actual_host}:{actual_port}/")
             print("Press Ctrl+C to stop.")
+            if args.open_browser:
+                threading.Thread(
+                    target=_open_browser_when_ready,
+                    args=(actual_host, actual_port),
+                    daemon=True,
+                ).start()
             try:
                 server.serve_forever()
             except KeyboardInterrupt:

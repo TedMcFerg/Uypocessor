@@ -3,7 +3,7 @@
 Drop-in replacement for Animals' ``play.py --adapter`` interface::
 
     python play.py World_Manifest.json ^
-        --processor E:\\Projects\\Uypocessor-codex-general-processor ^
+        --processor ../../Uypocesser ^
         --adapter uypocessor.animals_adapter ^
         --save haven.db
 
@@ -28,6 +28,12 @@ from typing import Any, Callable
 from urllib.request import Request, urlopen
 import uuid
 
+from .app_manifest import (
+    SUPPORTED_CAPABILITIES,
+    find_manifest_for_target,
+    load_app_manifest,
+    manifest_to_v1_files,
+)
 from .evaluator import (
     StructureDef,
     UypoEvaluator,
@@ -53,18 +59,6 @@ ADAPTER_VERSION = "1.0.0"
 DEFAULT_MAX_STEPS = 50_000
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
 MAX_OLLAMA_BYTES = 131_072
-SUPPORTED_CAPABILITIES = frozenset({
-    "stateful_workspace",
-    "instance_references",
-    "relations",
-    "records",
-    "lists",
-    "persistent_workspace",
-    "semantic_generation",
-    "productive_stalls",
-    "adventure_context",
-    "workspace_notes",
-})
 REQUIRED_VIEW_FIELDS = frozenset({"World", "Goal", "Scene", "Actions", "Status", "State"})
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CODE_FENCE_RE = re.compile(r"^```(?:uypocode|uypo|json)?\s*\r?\n([\s\S]*?)\r?\n```$", re.IGNORECASE)
@@ -111,63 +105,22 @@ class CompatEvaluator(UypoEvaluator):
 
 
 def _find_manifest(world: Path) -> Path:
-    resolved = world.resolve()
-    if resolved.suffix == ".json":
-        return resolved
-    for parent in (resolved.parent, resolved.parent.parent):
-        candidate = parent / "World_Manifest.json"
-        if candidate.is_file():
-            return candidate
-    raise ValueError(f"Could not find World_Manifest.json for {world}.")
+    found = find_manifest_for_target(world)
+    if found is not None:
+        return found
+    raise ValueError(f"Could not find app_manifest.json or World_Manifest.json for {world}.")
 
 
 def resolve_manifest(world: Path) -> tuple[dict[str, Any], list[Path]]:
-    """Validate a World_Manifest.json (or standalone .uypo world) and return ordered files."""
+    """Validate a manifest (v1 World_Manifest.json or v2 app_manifest.json) and return ordered files."""
     resolved = world.resolve()
-    explicit = resolved.suffix == ".json"
-    manifest = _find_manifest(resolved)
-    root = manifest.parent
-    try:
-        spec = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Invalid manifest {manifest}: {exc}") from exc
-
-    if not isinstance(spec, dict) or spec.get("manifest_version") != 1:
-        raise ValueError("Expected world manifest version 1.")
-    if spec.get("language") != "Uypocode" or spec.get("language_version") not in ("6.0", "6.1", "7.0"):
-        raise ValueError("Unsupported manifest language or version.")
-    if spec.get("entry_function") != "Initialize":
+    explicit = resolved.suffix.lower() == ".json"
+    manifest_path = _find_manifest(resolved)
+    override = None if explicit else resolved
+    parsed = load_app_manifest(manifest_path, override_entry=override)
+    if parsed.entry.init_function != "Initialize":
         raise ValueError("The world manifest must export entry_function 'Initialize'.")
-
-    capabilities = spec.get("capabilities")
-    required = capabilities.get("required") if isinstance(capabilities, dict) else None
-    if not isinstance(required, list) or not all(isinstance(x, str) for x in required):
-        raise ValueError("Expected a list of required capabilities.")
-    missing = set(required) - SUPPORTED_CAPABILITIES
-    if missing:
-        raise ValueError("Unsupported capabilities: " + ", ".join(sorted(missing)))
-
-    def resolve_rel(name: Any) -> Path:
-        if not isinstance(name, str) or Path(name).is_absolute():
-            raise ValueError("Expected a relative Uypocode path.")
-        path = (root / name).resolve()
-        if not path.is_relative_to(root) or path.suffix != ".uypo" or not path.is_file():
-            raise ValueError(f"Invalid or missing Uypocode file in manifest: {name}")
-        return path
-
-    dependencies = spec.get("dependencies")
-    if not isinstance(dependencies, list):
-        raise ValueError("Expected an ordered list of dependencies.")
-    files = [resolve_rel(dep) for dep in dependencies]
-    if explicit:
-        files.append(resolve_rel(spec.get("entry")))
-    else:
-        if resolved.suffix != ".uypo" or not resolved.is_file():
-            raise ValueError(f"Invalid or missing world file: {world}")
-        files.append(resolved)
-    if len(set(files)) != len(files):
-        raise ValueError("Each program file must be loaded only once.")
-    return spec, files
+    return manifest_to_v1_files(parsed)
 
 
 def _strip_code_fence(text: str) -> str:

@@ -28,9 +28,25 @@ class Suggestion:
 
 
 @dataclass(frozen=True)
+class DictionaryCandidate:
+    """Read-only unloaded dictionary match discovered before proposing a new relation."""
+
+    name: str
+    version: str
+    symbol: str
+    kind: str
+    signature: str
+    import_statement: str
+    requires: tuple[str, ...] = ()
+    score: float = 0.0
+    reason: str = ""
+
+
+@dataclass(frozen=True)
 class Discovery:
     status: str
     suggestions: tuple[Suggestion, ...] = ()
+    dictionary_candidates: tuple[DictionaryCandidate, ...] = ()
 
 
 def visible_functions(env):
@@ -307,7 +323,10 @@ class RelationScope:
 
 def discover_relations(evaluator: UypoEvaluator, env: Env, receiver: UypoInstance,
                        site: ASTNode, miss: Resolution) -> Discovery | None:
-    """Search the live lookup scope before rollback. Retain only frozen output."""
+    """Search the live lookup scope before rollback, plus read-only unloaded dictionary discovery.
+
+    Retains only frozen output. Never imports dictionaries, grants capabilities, or runs code.
+    """
     if (miss.observation != "Missing_Relation" or miss.mode == "Strict" or
             miss.action not in ("Suggest_Existing_Composition", "Request_Relation_Draft")):
         return None
@@ -315,4 +334,35 @@ def discover_relations(evaluator: UypoEvaluator, env: Env, receiver: UypoInstanc
             or site.callee.attr != miss.member or receiver.instance_id != miss.receiver_id
             or evaluator.workspace.instances.get(miss.receiver_id) is not receiver):
         return Discovery("Needs_Context")
-    return RelationScope(evaluator, env, receiver, site, miss).run()
+    scope_result = RelationScope(evaluator, env, receiver, site, miss).run()
+    dict_index = getattr(evaluator, "dictionary_index", None)
+    if dict_index is None:
+        return scope_result
+    loaded_names = tuple(evaluator.workspace.modules.keys())
+    raw_hits = dict_index.find_candidates_for_missing_relation(
+        member=miss.member,
+        receiver_type=miss.receiver_type,
+        exclude_modules=loaded_names,
+        top_k=5,
+    )
+    if not raw_hits:
+        return scope_result
+    dict_candidates = tuple(
+        DictionaryCandidate(
+            name=h["name"],
+            version=h["version"],
+            symbol=h["symbol"],
+            kind=h["kind"],
+            signature=h["signature"],
+            import_statement=h["import_statement"],
+            requires=tuple(h.get("requires") or ()),
+            score=float(h.get("score") or 0.0),
+            reason=str(h.get("reason") or ""),
+        )
+        for h in raw_hits
+    )
+    return Discovery(
+        status=scope_result.status,
+        suggestions=scope_result.suggestions,
+        dictionary_candidates=dict_candidates,
+    )

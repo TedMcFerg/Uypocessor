@@ -10,6 +10,13 @@ import sqlite3
 import sys
 from urllib.request import Request, urlopen
 
+from .dictionary_index import (
+    DiscoveryContext,
+    format_catalog_overview,
+    format_dependencies,
+    format_describe,
+    format_search_results,
+)
 from .nl_router import (
     DEFAULT_CONFIDENCE_THRESHOLD,
     DEFAULT_OLLAMA_MODEL,
@@ -55,6 +62,13 @@ def display(result, use_json=False, *, show_null=False):
         if result.discovery is not None:
             for hit in result.discovery.suggestions:
                 print(f"  {hit.kind} — {hit.expression} ({hit.reason})", file=sys.stderr)
+            for cand in getattr(result.discovery, "dictionary_candidates", ()):
+                req_note = f" [requires: {', '.join(cand.requires)}]" if cand.requires else ""
+                print(
+                    f"  Available_Dictionary — {cand.import_statement} "
+                    f"(provides {cand.symbol}: {cand.signature}){req_note}",
+                    file=sys.stderr,
+                )
         if detail.get("snippet"):
             print(detail["snippet"], file=sys.stderr)
     return 0 if result.ok else 1
@@ -88,6 +102,12 @@ def draft(processor, model, text):
 
 HELP = """Enter Uypocode, precise English, a loose sketch, or natural language (Open mode). Use :run for a multiline file.
 :dicts                 List available dictionaries
+:catalog [category]    Level-0 overview of indexed dictionary categories and capabilities
+:search <concept>      Rank relevant dictionaries across the index (offline deterministic + optional embeddings)
+:describe <dict> [L1|L2|L3|L4|Symbol]  Inspect dictionary metadata, signatures, definitions, or full source
+:why-loaded <dict>     Explain why a dictionary is (or is not) loaded in this workspace
+:dependencies <dict>   Show direct/transitive dependencies, dependents, and required capabilities
+:context [query]       Show active workspace context and token-budgeted dictionary allocation
 :use <import>          Import a dictionary, for example :use Systems@"0.1.0" as S
 :schema                Show visible names, boundaries and signatures
 :run <path>            Run a project file atomically
@@ -97,8 +117,14 @@ HELP = """Enter Uypocode, precise English, a loose sketch, or natural language (
 :slang [add|remove|clear]  Inspect or manage the backup Slang dictionary
 :ask <request>         Request a preview-only draft from local Ollama (confirm with :accept/:reject)
 :relation <json>       Draft one relation from the last v7 Open miss. Never executes it.
-:validate <json>       Check the last relation draft against example and counterexample fixtures
+:validate <json>       Check the last relation draft against example, counterexample, optional boundaries/properties
 :review Accept|Reject  Decide on the latest validation trial without installing it
+:install [--retry]     Atomically install the latest accepted relation (optional --retry re-evaluates the missed call)
+:relations [all]       List installed workspace relations with version, state, hash, and operational metrics
+:pending               Show pending relation lifecycle stage, candidate, trial, and review state
+:history [relation]    Show lifecycle audit events for all relations or one specific relation
+:revoke <rel> [reason] Revoke an installed relation and cascade-invalidate its dependents
+:export-relations <Dict> [path] [rel ...]  Export active installed relations into a portable .uypo dictionary
 :accept                Apply only the current :ask draft
 :reject                Discard the current draft and pending natural-language fragments
 :quit                  Close this workspace"""
@@ -149,6 +175,7 @@ def console(proc, model=None, *, threshold=DEFAULT_CONFIDENCE_THRESHOLD, slang: 
     pending = None
     candidate = None
     relation_trial = None
+    reviewed_bundle = None
     pending_fragments: list[str] = []
     recent_turns: list[TurnRecord] = []
     learned_by_revision: dict[int, str] = {}
@@ -163,8 +190,10 @@ def console(proc, model=None, *, threshold=DEFAULT_CONFIDENCE_THRESHOLD, slang: 
         if command in (":relation", ":validate", ":reject", ":ask", ":undo"):
             proc.discard_relation_review()
             relation_trial = None
-        elif command in (":run", ":preview", ":use") or not command.startswith(":"):
+            reviewed_bundle = None
+        elif command in (":run", ":preview", ":use", ":load") or not command.startswith(":"):
             relation_trial = None
+            reviewed_bundle = None
         try:
             if command in (":quit", ":exit", ":q"):
                 return 0
@@ -173,6 +202,65 @@ def console(proc, model=None, *, threshold=DEFAULT_CONFIDENCE_THRESHOLD, slang: 
             elif command == ":dicts":
                 for d in proc.catalog():
                     print(f"{d['name']}@{d['version']}  {', '.join(d['exports'])}")
+            elif command == ":catalog":
+                print(format_catalog_overview(
+                    proc.dictionary_index,
+                    category=arg.strip() or None,
+                    loaded=tuple(proc.workspace.modules.keys()),
+                ))
+            elif command == ":search":
+                if not arg.strip():
+                    print("Usage: :search <concept>")
+                    continue
+                ctx = DiscoveryContext(
+                    query=arg.strip(),
+                    workspace_types=proc.active_workspace_types(),
+                    loaded_modules=tuple(proc.workspace.modules.keys()),
+                )
+                print(format_search_results(proc.dictionary_index, arg.strip(), ctx=ctx))
+            elif command == ":describe":
+                parts = arg.strip().split(None, 1)
+                if not parts:
+                    print("Usage: :describe <dictionary> [L1|L2|L3|L4|Symbol]")
+                    continue
+                print(format_describe(proc.dictionary_index, parts[0], detail=parts[1] if len(parts) > 1 else ""))
+            elif command == ":why-loaded":
+                if not arg.strip():
+                    print("Usage: :why-loaded <dictionary>")
+                    continue
+                info = proc.why_loaded(arg.strip())
+                if not info["loaded"]:
+                    status = "indexed but not loaded" if info["indexed"] else "not found in index"
+                    print(f"{info['name']}: not loaded ({status}).")
+                else:
+                    lines = [f"{info['name']}@{info['version']}: loaded"]
+                    if info["aliases"]:
+                        lines.append(f"  Aliases    : {', '.join(info['aliases'])}")
+                    for ev in info["reasons"]:
+                        lines.append(f"  Provenance : rev {ev['revision']} — {ev['reason']}")
+                    if info["loaded_dependents"]:
+                        lines.append(f"  Used by    : {', '.join(info['loaded_dependents'])}")
+                    if info["requires"]:
+                        lines.append(f"  Requires   : {', '.join(info['requires'])}")
+                    print("\n".join(lines))
+            elif command == ":dependencies":
+                if not arg.strip():
+                    print("Usage: :dependencies <dictionary>")
+                    continue
+                print(format_dependencies(proc.dictionary_index, arg.strip()))
+            elif command == ":context":
+                rep = proc.context_report(query=arg.strip())
+                cs = rep["catalog_slice"]
+                print(
+                    f"Workspace Context (revision {rep['revision']}):\n"
+                    f"  Loaded modules ({len(rep['loaded_modules'])}): {', '.join(rep['loaded_modules']) or '(none)'}\n"
+                    f"  Workspace types : {', '.join(rep['workspace_types']) or '(none)'}\n"
+                    f"  Dictionary index: {rep['indexed_dictionaries']} total | "
+                    f"shown {cs['included_count']} | omitted {cs['omitted_count']} | "
+                    f"budget ~{cs['estimated_tokens']}/{cs['token_budget']} tokens"
+                )
+                if rep["rendered_catalog"].strip():
+                    print(rep["rendered_catalog"].rstrip())
             elif command == ":schema":
                 print(proc.schema(max_chars=12000))
             elif command == ":slang":
@@ -207,13 +295,98 @@ def console(proc, model=None, *, threshold=DEFAULT_CONFIDENCE_THRESHOLD, slang: 
                 result = proc.review_relation(candidate, relation_trial, decision=arg)
                 print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
                 if result.review is not None:
+                    if result.next_step == "Request_Installation":
+                        reviewed_bundle = (candidate, relation_trial, result.review)
+                    else:
+                        reviewed_bundle = None
                     relation_trial = None
+            elif command == ":install":
+                if reviewed_bundle is None:
+                    raise ValueError("First accept a validated relation with :review Accept.")
+                flags = arg.split()
+                retry_flag = "--retry" in flags
+                allow_side_effects = "--allow-side-effects" in flags
+                cand, trial, rev = reviewed_bundle
+                installed = proc.install_relation(
+                    cand,
+                    trial,
+                    rev,
+                    retry=retry_flag,
+                    allow_side_effects=allow_side_effects,
+                )
+                reviewed_bundle = None
+                candidate = None
+                relation_trial = None
+                print(json.dumps(installed.to_dict(), ensure_ascii=False, indent=2))
+            elif command == ":relations":
+                include_all = arg.strip().lower() == "all"
+                records = proc.list_installed_relations(include_revoked=include_all)
+                if not records:
+                    print("No installed workspace relations.")
+                else:
+                    for rec in records:
+                        m = proc.relation_metrics(rec.relation_key)
+                        metric_str = (
+                            f"uses={m.total_uses} (ok={m.success_count}, fail={m.failure_count}, "
+                            f"steps={m.total_steps}, avg={m.avg_ms:.2f}ms)"
+                            if m is not None
+                            else "uses=0"
+                        )
+                        print(
+                            f"{rec.relation_key} v{rec.version} [{rec.state}] :{rec.effect} "
+                            f"hash={rec.source_hash[:12]} {metric_str}"
+                        )
+            elif command == ":pending":
+                status = dict(proc.pending_relation_status())
+                status["console_candidate"] = (
+                    f"{candidate.request.receiver_type}.{candidate.request.member}"
+                    if candidate is not None
+                    else None
+                )
+                status["console_validated"] = relation_trial.trial_id if relation_trial is not None else None
+                status["console_ready_to_install"] = reviewed_bundle is not None
+                print(json.dumps(status, ensure_ascii=False, indent=2))
+            elif command == ":history":
+                rel_key = arg.strip() or None
+                events = proc.relation_events(rel_key)
+                if not events:
+                    print("No relation lifecycle history recorded.")
+                else:
+                    print(json.dumps([ev.to_dict() for ev in events], ensure_ascii=False, indent=2))
+            elif command == ":revoke":
+                parts = arg.strip().split(None, 1)
+                if not parts:
+                    print("Usage: :revoke <relation_key> [reason]")
+                    continue
+                rel_key = parts[0]
+                reason = parts[1] if len(parts) > 1 else "Revoked via console"
+                revoked = proc.revoke_relation(rel_key, reason=reason, cascade_dependents=True)
+                print(json.dumps(revoked, ensure_ascii=False, indent=2))
+            elif command == ":export-relations":
+                parts = arg.strip().split()
+                if not parts:
+                    print("Usage: :export-relations <DictionaryName> [output_path] [relation_key ...]")
+                    continue
+                dict_name = parts[0]
+                output_path = None
+                keys = None
+                if len(parts) >= 2 and (parts[1].endswith(".uypo") or "/" in parts[1] or "\\" in parts[1]):
+                    output_path = parts[1]
+                    keys = parts[2:] or None
+                elif len(parts) >= 2:
+                    keys = parts[1:]
+                exported = proc.export_relations(dict_name, relation_keys=keys, output_path=output_path)
+                print(json.dumps(exported, ensure_ascii=False, indent=2))
             elif command == ":validate":
                 if candidate is None or proc.last_relation_miss is None:
                     raise ValueError("First request a relation draft with :relation.")
                 fixtures = json.loads(arg)
-                if not isinstance(fixtures, dict) or set(fixtures) != {"example", "counterexample"}:
-                    raise ValueError("Expected example and counterexample fixtures.")
+                allowed_keys = {"example", "counterexample", "boundaries", "properties"}
+                required_keys = {"example", "counterexample"}
+                if (not isinstance(fixtures, dict)
+                        or not required_keys <= set(fixtures)
+                        or set(fixtures) - allowed_keys):
+                    raise ValueError("Expected example and counterexample fixtures (and optional boundaries/properties).")
                 relation_trial = proc.validate_relation(candidate, **fixtures)
                 print(json.dumps(relation_trial.to_dict(), ensure_ascii=False, indent=2))
             elif command == ":relation":
@@ -307,7 +480,15 @@ def console(proc, model=None, *, threshold=DEFAULT_CONFIDENCE_THRESHOLD, slang: 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Uypocessor • standalone Uypocode 7.0 (Open mode default)")
     parser.add_argument("--project", type=Path, help="Project directory with optional start.uypo and dictionaries/")
-    parser.add_argument("--home", "--dir", dest="home_dir", type=Path, help="Uypocessor kernel home folder (kernel/, dictionaries/, workspace/)")
+    parser.add_argument("--home", "--dir", dest="home_dir", type=Path, help="Uypocessor kernel home folder (kernel/, kernels/, dictionaries/, uypos/, workspace/)")
+    parser.add_argument("--kernel", dest="kernel_name", help="Kernel profile id from kernels/ (default: general) or explicit manifest path")
+    parser.add_argument("--catalog-dir", type=Path, help="Directory containing Dictionary_of_Dictionaries.uypo / .json")
+    parser.add_argument("--boot", action="store_true", help="Launch the interactive Human Boot Launcher menu")
+    parser.add_argument("--machine", action="store_true", help="Run the extensive Machine Interface (JSON stdin/stdout or --stream NDJSON RPC)")
+    parser.add_argument("--stream", "--ndjson", dest="stream", action="store_true", help="Keep --machine or --external-stdio running in persistent line-delimited JSON (NDJSON) mode")
+    parser.add_argument("--request", help="Inline JSON request string for --machine")
+    parser.add_argument("--action", dest="machine_action", help="Single named action for --machine (e.g. status, capabilities, list_kernels)")
+    parser.add_argument("--console", action="store_true", help="Open the direct Uypocode console without the boot launcher")
     parser.add_argument("--load", type=Path, help="Load any .uypo file, World_Manifest.json, or world folder into a kernel session")
     parser.add_argument("--external-stdio", action="store_true", help="Run as a JSON stdin/stdout external processor (for play.py --external)")
     parser.add_argument("--provider", help="LLM provider for kernel sessions: ollama, openai, gemini, anthropic, or none")
@@ -322,6 +503,9 @@ def main(argv=None):
     action.add_argument("--run", type=Path, help="Execute a strict file relative to the project")
     action.add_argument("--eval", metavar="SOURCE", help="Evaluate a single submission")
     action.add_argument("--list-dicts", action="store_true", help="List available dictionaries")
+    action.add_argument("--list-kernels", action="store_true", help="List available kernel profiles")
+    action.add_argument("--list-uypos", action="store_true", help="List discovered runnable Uypos")
+    action.add_argument("--catalog", metavar="COMMAND", help="Run one read-only Dictionary of Dictionaries query (e.g. 'search feedback')")
     action.add_argument("--schema", action="store_true", help="Show the active public schema")
     parser.add_argument("--json", action="store_true", help="Return one JSON object")
     parser.add_argument("--guided", action="store_true", help="Enable precise English and sketches for --eval in Strict mode")
@@ -338,11 +522,44 @@ def main(argv=None):
         help=f"Minimum LLM confidence in [0.0, 1.0] to auto-execute natural language (default: {DEFAULT_CONFIDENCE_THRESHOLD:.2f})",
     )
     args = parser.parse_args(argv)
+    if args.machine:
+        from . import machine_interface
+        mach_argv: list[str] = []
+        if args.home_dir is not None:
+            mach_argv.extend(["--home", str(args.home_dir)])
+        if args.kernel_name:
+            mach_argv.extend(["--kernel", args.kernel_name])
+        if args.catalog_dir is not None:
+            mach_argv.extend(["--catalog-dir", str(args.catalog_dir)])
+        if args.db and args.db != ":memory:":
+            mach_argv.extend(["--workspace", str(args.db)])
+        if args.provider:
+            mach_argv.extend(["--provider", args.provider])
+        chosen_model = args.model or args.ollama_model
+        if args.no_ollama and not args.provider and not args.model:
+            mach_argv.extend(["--provider", "none"])
+        elif chosen_model:
+            mach_argv.extend(["--model", chosen_model])
+        if args.api_base:
+            mach_argv.extend(["--api-base", args.api_base])
+        mach_argv.extend(["--threshold", str(args.confidence_threshold)])
+        if args.stream:
+            mach_argv.append("--stream")
+        if args.request is not None:
+            mach_argv.extend(["--request", args.request])
+        if args.machine_action is not None:
+            mach_argv.extend(["--action", args.machine_action])
+        return machine_interface.main(mach_argv)
+
     if args.external_stdio:
         from . import external_cli
         ext_argv: list[str] = []
         if args.home_dir is not None:
             ext_argv.extend(["--dir", str(args.home_dir)])
+        if args.kernel_name:
+            ext_argv.extend(["--kernel", args.kernel_name])
+        if args.catalog_dir is not None:
+            ext_argv.extend(["--catalog-dir", str(args.catalog_dir)])
         if args.db and args.db != ":memory:":
             ext_argv.extend(["--workspace", str(args.db)])
         if args.provider:
@@ -355,11 +572,112 @@ def main(argv=None):
         if args.api_base:
             ext_argv.extend(["--api-base", args.api_base])
         ext_argv.extend(["--threshold", str(args.confidence_threshold)])
+        if args.stream:
+            ext_argv.append("--stream")
         return external_cli.main(ext_argv)
 
     batch = args.eval is not None or args.run is not None
-    if (args.load is not None or args.home_dir is not None) and not (batch or args.list_dicts or args.schema):
+    query_action = args.list_dicts or args.list_kernels or args.list_uypos or (args.catalog is not None) or args.schema
+
+    if args.list_kernels:
+        from .kernel_engine import load_kernel_home
+        from .registry import discover_kernels
+        try:
+            home = load_kernel_home(args.home_dir)
+            items = [
+                {
+                    "id": k.id,
+                    "name": k.name,
+                    "version": k.version,
+                    "mode": k.mode,
+                    "provider": k.provider,
+                    "model": k.model,
+                    "description": k.description,
+                    "is_default": k.is_default,
+                    "manifest_path": str(k.manifest_path),
+                }
+                for k in discover_kernels(home.root)
+            ]
+            return display(Result(True, items), args.json)
+        except (OSError, ValueError) as exc:
+            return display(Result(False, stall={"reason": "Kernel_Error", "detail": str(exc)}), args.json)
+
+    if args.list_uypos:
+        from .kernel_engine import load_kernel_home
+        from .registry import discover_uypos
+        try:
+            home = load_kernel_home(args.home_dir, kernel_name=args.kernel_name)
+            items = [
+                {
+                    "id": u.id,
+                    "title": u.title,
+                    "kind": u.kind,
+                    "path": str(u.path),
+                    "rel_path": u.rel_path,
+                    "description": u.description,
+                    "preferred_kernel": u.preferred_kernel,
+                    "tags": list(u.tags),
+                    "source_group": u.source_group,
+                }
+                for u in discover_uypos(home.root, uypos_dir=home.uypos_dir)
+            ]
+            return display(Result(True, items), args.json)
+        except (OSError, ValueError) as exc:
+            return display(Result(False, stall={"reason": "Uypo_Error", "detail": str(exc)}), args.json)
+
+    if args.catalog is not None:
+        from .catalog_bridge import CatalogDatabase, execute_catalog_command, format_catalog_response
+        from .kernel_engine import load_kernel_home
+        try:
+            home = load_kernel_home(args.home_dir, kernel_name=args.kernel_name)
+            cat = CatalogDatabase.open(
+                home_root=home.root,
+                catalog_dir=args.catalog_dir,
+                manifest_paths=home.catalog_paths,
+            )
+            cat_action, data = execute_catalog_command(cat, args.catalog)
+            if args.json:
+                return display(Result(True, data), True)
+            print(str(data) if cat_action == "help" else format_catalog_response(cat_action, data))
+            return 0
+        except Exception as exc:
+            return display(Result(False, stall={"reason": "Catalog_Error", "detail": str(exc)}), args.json)
+
+    # Interactive Boot Launcher when explicitly requested, or when starting with
+    # only the kernel running (no --project, --load, --console, or batch/query flags).
+    should_boot = (
+        args.boot
+        or (
+            not batch
+            and not query_action
+            and not args.console
+            and args.load is None
+            and args.project is None
+        )
+    )
+    if should_boot:
+        from .boot_launcher import run_boot_launcher
+        chosen_model = args.model or args.ollama_model
+        provider_name = "none" if (args.no_ollama and not args.provider and not args.model) else args.provider
+        ws = None if (args.db is None or args.db == ":memory:") else Path(args.db)
+        try:
+            return run_boot_launcher(
+                home_dir=args.home_dir,
+                kernel_name=args.kernel_name,
+                catalog_dir=args.catalog_dir,
+                workspace=ws,
+                provider_name=provider_name,
+                model=chosen_model,
+                threshold=args.confidence_threshold,
+                api_base=args.api_base,
+            )
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print(f"Cannot run kernel boot launcher: {exc}", file=sys.stderr)
+            return 1
+
+    if args.load is not None and not (batch or query_action):
         from . import external_cli
+        from .catalog_bridge import CatalogDatabase
         from .kernel_engine import open_kernel_session
         chosen_model = args.model or args.ollama_model
         provider_name = "none" if (args.no_ollama and not args.provider and not args.model) else args.provider
@@ -367,6 +685,7 @@ def main(argv=None):
         try:
             with open_kernel_session(
                 home_dir=args.home_dir,
+                kernel_name=args.kernel_name,
                 target=args.load,
                 workspace=ws,
                 provider_name=provider_name,
@@ -374,13 +693,18 @@ def main(argv=None):
                 threshold=args.confidence_threshold,
                 api_base=args.api_base,
             ) as session:
-                return external_cli.run_interactive(session)
+                cat = CatalogDatabase.open(
+                    home_root=session.home.root,
+                    catalog_dir=args.catalog_dir,
+                    manifest_paths=session.home.catalog_paths,
+                )
+                return external_cli.run_interactive(session, catalog=cat)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             print(f"Cannot run kernel session: {exc}", file=sys.stderr)
             return 1
     if args.preview and not batch:
         parser.error("--preview requires --run or --eval")
-    if args.json and not (batch or args.list_dicts or args.schema):
+    if args.json and not (batch or query_action):
         parser.error("--json requires a batch action")
     if not (0.0 <= args.confidence_threshold <= 1.0):
         parser.error("--confidence-threshold must be between 0.0 and 1.0")
