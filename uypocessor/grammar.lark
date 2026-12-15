@@ -1,0 +1,323 @@
+// ============================================================================
+// Uypocode v6.1 / v7.0 - Native .uypo Grammar (Lark LALR(1) + Basic Lexer)
+// ============================================================================
+
+start: _sep? stmt_list?
+
+// ----------------------------------------------------------------------------
+// Statements & Top-Level Declarations
+// ----------------------------------------------------------------------------
+
+stmt_list: stmt (_sep stmt_list?)?
+
+?stmt: import_stmt
+     | dictionary_decl
+     | structure_decl
+     | relation_decl
+     | function_decl
+     | sketch_decl
+     | must_stmt
+     | return_stmt
+     | break_stmt
+     | skip_stmt
+     | expr_or_assign
+
+// --- Imports ---
+import_stmt: _KW_IMPORT IDENT import_path_rest? (_KW_AS IDENT)?
+import_path_rest: "." IDENT import_path_rest?                       -> import_subpath
+                | "." "{" _nl? ident_list "}"                       -> import_selective
+                | version_pin ("." "{" _nl? ident_list "}")?        -> import_versioned
+
+version_pin: "@" STRING
+
+// --- Dictionary Declaration ---
+dictionary_decl: _KW_DICTIONARY IDENT "{" _sep? dict_body? "}"
+dict_body: dict_item (_sep dict_body?)?
+?dict_item: STRING                                                  -> docstring
+          | _KW_BOUNDARY "{" _sep? boundary_body? "}"               -> boundary_block
+          | IDENT "=" _nl? expr                                     -> dict_attr
+          | structure_decl
+          | relation_decl
+          | function_decl
+          | import_stmt
+
+boundary_body: boundary_attr (_sep boundary_body?)?
+boundary_attr: IDENT "=" _nl? expr
+
+// --- Structure Declaration ---
+structure_decl: _KW_STRUCTURE IDENT (_KW_EXTENDS dotted_name)? modifier_clause? "{" _sep? struct_body? "}"
+struct_body: struct_member (_sep struct_body?)?
+?struct_member: STRING                                              -> docstring
+              | field_name (":" type_expr)? ("=" _nl? expr)?       -> field_decl
+// v6.0 permits implicit Any fields and a field named Boundary.
+?field_name: IDENT | _KW_BOUNDARY -> boundary_name
+
+// --- Relation & Function Declarations ---
+relation_decl: _KW_RELATION dotted_name "(" _nl? param_list? ")" return_type? modifier_clause? block
+function_decl: _KW_FUNCTION IDENT "(" _nl? param_list? ")" return_type? modifier_clause? block
+
+return_type: _THIN_ARROW type_expr
+param_list: param _nl? ("," _nl? param_list?)?
+param: IDENT (":" type_expr)? ("=" _nl? expr)?
+
+modifier_clause: ":" modifier_list
+modifier_list: modifier ("," _nl? modifier)*
+modifier: IDENT ("(" _nl? arg_list? ")")?
+
+// --- v6.1 Deferred Sketch Shorthand Declarations ---
+sketch_decl: SKETCH_KW IDENT ":" sketch_inline_items                -> sketch_inline_decl
+           | SKETCH_KW IDENT "{" _sep? sketch_block_items? "}"      -> sketch_block_decl
+
+sketch_inline_items: sketch_field_entry ("," _nl? sketch_inline_items?)?
+sketch_block_items: sketch_block_entry (_sep sketch_block_items?)?
+?sketch_block_entry: STRING                                         -> docstring
+                   | sketch_field_entry
+
+sketch_field_entry: IDENT "=" _nl? expr                             -> sketch_kv_eq
+                  | IDENT ":" _nl? expr                             -> sketch_kv_colon
+
+// --- Type Expressions ---
+type_expr: type_atom ("|" _nl? type_atom)*
+type_atom: type_name (LT _nl? type_args GT)? QMARK?
+type_name: dotted_name | SKETCH_KW | NULL
+type_args: type_expr _nl? ("," _nl? type_args?)?
+
+// --- Control & Assignment Statements ---
+must_stmt: _KW_MUST cond_expr (_KW_ELSE _nl? expr)?
+return_stmt: _KW_RETURN expr?
+break_stmt: _KW_BREAK expr?
+skip_stmt: _KW_SKIP
+
+expr_or_assign: expr assign_tail?
+assign_tail: _BIND_OP _nl? expr                                     -> bind_rhs
+           | "=" _nl? expr                                          -> assign_rhs
+
+// ----------------------------------------------------------------------------
+// Blocks & Control-Flow Expressions
+// ----------------------------------------------------------------------------
+
+block: "{" _sep? stmt_list? "}"
+
+if_expr: _KW_IF cond_expr block else_tail?
+else_tail: _KW_ELSE _KW_IF cond_expr block else_tail?               -> elif_branch
+         | _KW_ELSE block                                           -> else_branch
+
+when_expr: _KW_WHEN cond_expr "{" _sep? when_arms? "}"
+when_arms: when_arm (_sep when_arms?)?
+when_arm: when_pattern _FAT_ARROW _nl? expr                         -> when_case
+        | _KW_ELSE _FAT_ARROW _nl? expr                             -> when_else
+
+when_pattern: pattern_atom (("|" | ",") _nl? pattern_atom)*
+?pattern_atom: STRING                                               -> pat_string
+             | signed_number _DOTDOT signed_number                  -> pat_range
+             | signed_number                                        -> pat_number
+             | TRUE                                                 -> pat_true
+             | FALSE                                                -> pat_false
+             | NULL                                                 -> pat_null
+             | IDENT                                                -> pat_ident
+
+signed_number: MINUS? NUMBER
+
+while_expr: _KW_WHILE cond_expr block
+try_expr: _KW_TRY block _KW_ON_STALL ("(" IDENT ")")? block
+tx_expr: _KW_TRANSACTION block
+
+// ----------------------------------------------------------------------------
+// Expressions (Full - permits trailing `{ ... }` logic blocks)
+// ----------------------------------------------------------------------------
+
+?expr: if_expr
+     | when_expr
+     | while_expr
+     | try_expr
+     | tx_expr
+     | or_expr
+
+?or_expr: and_expr
+        | or_expr _KW_OR _nl? and_expr                              -> or_op
+
+?and_expr: not_expr
+         | and_expr _KW_AND _nl? not_expr                           -> and_op
+
+?not_expr: _KW_NOT not_expr                                         -> not_op
+         | cmp_expr
+
+?cmp_tok: CMP_OP_2 | LT | GT
+?cmp_expr: range_expr
+         | cmp_expr cmp_tok _nl? range_expr                         -> cmp_op
+
+?range_expr: add_expr
+           | add_expr _DOTDOT add_expr                              -> range_op
+           | add_expr _PLUSMINUS add_expr                           -> spread_op
+
+?add_tok: PLUS | MINUS
+?add_expr: mul_expr
+         | add_expr add_tok _nl? mul_expr                           -> add_op
+
+?mul_expr: unary_expr
+         | mul_expr MUL_OP _nl? unary_expr                          -> mul_op
+
+?unary_expr: MINUS unary_expr                                       -> neg_op
+           | "~" unary_expr                                         -> approx_op
+           | reference
+           | postfix
+
+// In a v6 proposal, -> Object.Method(args) quotes the call, including
+// the arguments. It must not invoke Object.Method during evaluation.
+reference: _THIN_ARROW dotted_name                                    -> ref_expr
+         | _THIN_ARROW dotted_name "(" _nl? arg_list? ")"              -> ref_call
+
+?postfix: atom
+        | postfix "." IDENT                                         -> attr_access
+        | postfix "(" _nl? arg_list? ")"                            -> call_expr
+        | postfix "[" _nl? expr _nl? "]"                            -> index_access
+        | postfix block                                             -> trailing_block
+
+?atom: NUMBER                                                       -> number_lit
+     | STRING                                                       -> string_lit
+     | TRUE                                                         -> true_lit
+     | FALSE                                                        -> false_lit
+     | NULL                                                         -> null_lit
+     | IDENT version_pin?                                           -> var_ref
+     | SKETCH_KW                                                    -> sketch_ref
+     | list_lit
+     | paren_or_record
+     | block                                                        -> logic_block
+
+// ----------------------------------------------------------------------------
+// Condition Expressions (No trailing `{ ... }` block to prevent ambiguity)
+// ----------------------------------------------------------------------------
+
+?cond_expr: c_or_expr
+
+?c_or_expr: c_and_expr
+          | c_or_expr _KW_OR _nl? c_and_expr                        -> or_op
+
+?c_and_expr: c_not_expr
+           | c_and_expr _KW_AND _nl? c_not_expr                     -> and_op
+
+?c_not_expr: _KW_NOT c_not_expr                                     -> not_op
+           | c_cmp_expr
+
+?c_cmp_expr: c_range_expr
+           | c_cmp_expr cmp_tok _nl? c_range_expr                   -> cmp_op
+
+?c_range_expr: c_add_expr
+             | c_add_expr _DOTDOT c_add_expr                        -> range_op
+             | c_add_expr _PLUSMINUS c_add_expr                     -> spread_op
+
+?c_add_expr: c_mul_expr
+           | c_add_expr add_tok _nl? c_mul_expr                     -> add_op
+
+?c_mul_expr: c_unary_expr
+           | c_mul_expr MUL_OP _nl? c_unary_expr                    -> mul_op
+
+?c_unary_expr: MINUS c_unary_expr                                   -> neg_op
+             | "~" c_unary_expr                                     -> approx_op
+             | reference
+             | c_postfix
+
+?c_postfix: c_atom
+          | c_postfix "." IDENT                                     -> attr_access
+          | c_postfix "(" _nl? arg_list? ")"                        -> call_expr
+          | c_postfix "[" _nl? expr _nl? "]"                        -> index_access
+
+?c_atom: NUMBER                                                     -> number_lit
+       | STRING                                                     -> string_lit
+       | TRUE                                                       -> true_lit
+       | FALSE                                                      -> false_lit
+       | NULL                                                       -> null_lit
+       | IDENT version_pin?                                         -> var_ref
+       | SKETCH_KW                                                  -> sketch_ref
+       | list_lit
+       | paren_or_record
+
+// ----------------------------------------------------------------------------
+// Collections, Records, Arguments & Identifiers
+// ----------------------------------------------------------------------------
+
+list_lit: "[" _nl? "]"                                              -> empty_list
+        | "[" _nl? list_items "]"
+
+list_items: expr _nl? ("," _nl? list_items?)?
+
+paren_or_record: "(" _nl? ")"                                       -> empty_record
+               | "(" _nl? record_fields ")"                         -> record_lit
+               | "(" _nl? expr _nl? ")"                             -> paren_expr
+
+record_fields: record_field _nl? ("," _nl? record_fields?)?
+record_field: IDENT "=" _nl? expr
+
+arg_list: call_arg _nl? ("," _nl? arg_list?)?
+call_arg: field_name "=" _nl? expr                                       -> named_arg
+        | IDENT _FAT_ARROW _nl? expr                                -> lambda_arg
+        | expr                                                      -> pos_arg
+
+ident_list: IDENT _nl? ("," _nl? ident_list?)?
+dotted_name: IDENT ("." IDENT)*
+
+// ----------------------------------------------------------------------------
+// Separators & Priority-Ordered Terminals (Basic Lexer Safe)
+// ----------------------------------------------------------------------------
+
+_sep: (NEWLINE | SEMI)+
+_nl: NEWLINE+
+
+// Priority 2: comments, multi-character operators, and word-bounded keywords
+COMMENT.2:       /\/\/[^\n]*/
+BLOCK_COMMENT.2: /\/\*[\s\S]*?\*\//
+
+_BIND_OP.2:      ":="
+_FAT_ARROW.2:    "=>"
+_THIN_ARROW.2:   "->"
+_DOTDOT.2:       ".."
+_PLUSMINUS.2:    "+-"
+CMP_OP_2.2:      /==|!=|<=|>=/
+
+_KW_IMPORT.2:      /\bImport\b/
+_KW_AS.2:          /\bas\b/
+_KW_DICTIONARY.2:  /\bDictionary\b/
+_KW_BOUNDARY.2:    /\bBoundary\b/
+_KW_STRUCTURE.2:   /\bStructure\b/
+_KW_EXTENDS.2:     /\bextends\b/
+_KW_RELATION.2:    /\bRelation\b/
+_KW_FUNCTION.2:    /\bFunction\b/
+_KW_MUST.2:        /\bMust\b/
+_KW_ELSE.2:        /\bElse\b/
+_KW_RETURN.2:      /\bReturn\b/
+_KW_BREAK.2:       /\bBreak\b/
+_KW_SKIP.2:        /\bSkip\b/
+_KW_IF.2:          /\bIf\b/
+_KW_WHEN.2:        /\bWhen\b/
+_KW_WHILE.2:       /\bWhile\b/
+_KW_TRY.2:         /\bTry\b/
+_KW_ON_STALL.2:    /\bOn_Stall\b/
+_KW_TRANSACTION.2: /\bTransaction\b/
+_KW_OR.2:          /\bor\b/
+_KW_AND.2:         /\band\b/
+_KW_NOT.2:         /\bnot\b/
+
+SKETCH_KW.2:       /\bSketch\b/
+TRUE.2:            /\bTrue\b/
+FALSE.2:           /\bFalse\b/
+NULL.2:            /\bNull\b/
+
+// Priority 1: single-character operators & literals
+LT:     "<"
+GT:     ">"
+PLUS:   "+"
+MINUS:  "-"
+MUL_OP: "*" | "/" | "%"
+QMARK:  "?"
+SEMI:   ";"
+
+NUMBER: /\d+(?:\.\d+)?/
+STRING: /"(?:[^"\\]|\\.)*"/
+IDENT:  /[A-Za-z_][A-Za-z0-9_]*/
+
+NEWLINE:   /\r?\n/
+WS_INLINE: /[ \t]+/
+
+%ignore WS_INLINE
+%ignore COMMENT
+%ignore BLOCK_COMMENT
