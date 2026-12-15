@@ -1,0 +1,35 @@
+// @uypo-kind: app
+// @uypo-title: Approval Workflow
+// @uypo-description: Guarded v7 dictionary/relation approval lifecycle built on State_Machine@1.0.0.
+// @uypo-kernel: strict
+// @uypo-tags: core, state-machine, workflow, governance, starter
+
+Import State_Machine@"1.0.0" as SM
+
+Flow := SM.Default_Machine("Relation_Approval", "Draft", "Unvalidated candidate")
+Flow.Add_State("Validated", Label = "Passed isolated replay tests")
+Flow.Add_State("Approved", Terminal = True, Label = "Accepted for versioned install")
+Flow.Add_State("Rejected", Terminal = True, Label = "Rejected and archived")
+
+Flow.Add_Transition("Draft", "validate", "Validated", Required_Flags = ["tests_passed"], Blocked_Flags = ["alias_leak"])
+Flow.Add_Transition("Validated", "revise", "Draft", Label = "Return to draft for edits")
+Flow.Add_Transition("Validated", "accept", "Approved", Required_Flags = ["human_reviewed"])
+Flow.Add_Transition("Validated", "reject", "Rejected", Required_Flags = ["human_reviewed"])
+Flow.Add_Transition("Draft", "reject", "Rejected")
+
+// Before tests pass, 'validate' is guarded off.
+Blocked_Check := Flow.Can_Transition("validate")
+
+Flow.Set_Flag("tests_passed")
+Flow.Step("validate", Note = "Two independent fixtures passed replay.")
+Flow.Step("accept", Extra_Flags = ["human_reviewed"], Note = "Reviewed and accepted.")
+
+Banner := "Approval Workflow finished in state '" + Flow.Current_State + "' after " + Flow.Step_Count.To_Text() + " step(s)."
+(
+    Banner = Banner,
+    Initial_Blocked_Reason = Blocked_Check.Reason,
+    Current_State = Flow.Current_State,
+    Is_Terminal = Flow.Is_Terminal(),
+    Steps = Flow.Step_Count,
+    Unreachable = Flow.Unreachable_States()
+)

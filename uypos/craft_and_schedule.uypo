@@ -1,0 +1,62 @@
+// @uypo-kind: app
+// @uypo-title: Craft & Schedule
+// @uypo-description: Composes Units_And_Quantities, Transformation_And_Recipes, and Time_And_Schedules for measured crafting and workshop timing.
+// @uypo-kernel: strict
+// @uypo-tags: modeling, units, recipes, crafting, time, starter
+
+Import Units_And_Quantities@"1.0.0" as U
+Import Transformation_And_Recipes@"1.0.0" as Craft
+Import Time_And_Schedules@"1.0.0" as TS
+
+Units := U.Standard_Registry("Workshop_Units")
+Units.Register("boards", "Lumber", 1, 0, "Fence Board")
+Units.Register("panels", "Assembly", 1, 0, "Fence Panel")
+
+// Convert liquid stain from mL to L and compute uncertain board demand for 5..6 panels.
+Stain_Liters := Units.Convert(U.Measure(2500, "mL"), "L")
+Board_Rate := U.Rate.New("Boards_Per_Panel", 4, "boards", "panels")
+Board_Estimate := Units.Apply_Rate(U.Measure(5..6, "panels"), Board_Rate)
+
+Shop := Craft.Default_Workshop("Haven_Woodshop")
+Shop.Add_Stock("boards", "boards", 30)
+Shop.Add_Stock("nails", "count", 100)
+Shop.Add_Stock("stain", "L", Stain_Liters.Amount)
+Shop.Add_Stock("hand_saw", "tools", 1, Is_Catalyst = True)
+Shop.Add_Stock("fence_panel", "panels", 0, Capacity = 10)
+
+Shop.Register_Recipe(
+    Recipe_ID = "build_panel",
+    Label = "Build Stained Fence Panel",
+    Inputs = [
+        Craft.Line("boards", "boards", 4),
+        Craft.Line("nails", "count", 12),
+        Craft.Line("stain", "L", 0.4)
+    ],
+    Outputs = [Craft.Line("fence_panel", "panels", 1)],
+    Catalysts = [Craft.Line("hand_saw", "tools", 1)],
+    Byproducts = [Craft.Line("sawdust", "kg", 0.5)],
+    Duration = 1
+)
+
+Clock := TS.Default_Clock("Shop_Clock", Unit = "hours", Start_At = 8, Units_Per_Day = 24)
+Clock.Schedule("lunch-break", "Midday shop break", Due_At = 12, Tag = "break")
+Clock.Register_Cooldown("stain_cure", Duration = 4)
+
+Run := Shop.Execute_Recipe("build_panel", Batches = 5)
+Tick := Clock.Advance(Run.Duration)
+Clock.Trigger_Cooldown("stain_cure")
+
+Banner := "Crafted " + Shop.Level_Of("fence_panel").To_Text() + " panels in " + Run.Duration.To_Text() + "h (saw still intact, " + Shop.Level_Of("boards").To_Text() + " boards left)."
+(
+    Banner = Banner,
+    Stain_Loaded_L = Stain_Liters.Amount,
+    Board_Estimate_Low = Board_Estimate.Low,
+    Board_Estimate_High = Board_Estimate.High,
+    Panels_Built = Shop.Level_Of("fence_panel"),
+    Boards_Left = Shop.Level_Of("boards"),
+    Sawdust_Kg = Shop.Level_Of("sawdust"),
+    Saw_Count = Shop.Level_Of("hand_saw"),
+    Clock_Hour = Tick.Time_Of_Day,
+    Fired_Events = Tick.Fired.Length(),
+    Cure_Remaining_Hours = Clock.Remaining_Cooldown("stain_cure")
+)

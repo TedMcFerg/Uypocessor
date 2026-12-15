@@ -1,0 +1,50 @@
+// @uypo-kind: app
+// @uypo-title: Escrow Pact
+// @uypo-description: Composes Ledger_And_Exchange@1.0.0 and Social_Relations@1.0.0 for escrow-backed promises, double-entry settlement, and guild reputation.
+// @uypo-kernel: strict
+// @uypo-tags: modeling, cognitive, ledger, escrow, social, trust, starter
+
+Import Ledger_And_Exchange@"1.0.0" as L
+Import Social_Relations@"1.0.0" as Soc
+
+// Set up zero-sum double-entry ledger with an explicit treasury clearing account
+Ledger := L.Default_Ledger("Haven_Exchange", Currency = "credits")
+Ledger.Open_Account("treasury", "Haven_Mint", Allow_Overdraft = True)
+Ledger.Open_Account("mara_acct", "mara")
+Ledger.Open_Account("tomas_acct", "tomas")
+Ledger.Transfer("treasury", "mara_acct", 200, Memo = "Initial treasury grant")
+
+// Set up social network and Timber Guild faction
+Net := Soc.Default_Network("Haven_Community")
+Net.Register_Agent("mara")
+Net.Register_Agent("tomas")
+Net.Register_Agent("elena")
+Net.Create_Faction("guild", "Timber Guild", Members = ["mara", "elena"])
+Net.Set_Tie("mara", "tomas", Trust = 0.2, Familiarity = 0.3, Role_Label = "Supplier")
+Net.Set_Tie("elena", "tomas", Trust = 0.4, Familiarity = 0.5, Role_Label = "Supplier")
+
+// Mara places 120 credits in escrow against Tomas's promise to deliver timber
+Ledger.Hold_Escrow("esc-timber", "mara_acct", "tomas_acct", 120, Memo = "Timber delivery")
+Net.Make_Promise("prom-timber", "tomas", "mara", "Deliver 40 seasoned oak boards", Weight = 0.3)
+
+Mara_Avail_While_Held := Ledger.Available_Of("mara_acct")
+
+// Tomas delivers -> commitment fulfilled and escrow settled atomically
+Net.Fulfill_Commitment("prom-timber")
+Ledger.Release_Escrow("esc-timber")
+
+Audit := Ledger.Audit_Balance()
+Standing := Net.Faction_Standing("tomas", "guild")
+Rep := Net.Reputation_Of("tomas")
+
+Banner := "Escrow Pact settled: Tomas holds " + Ledger.Balance_Of("tomas_acct").To_Text() + " credits, Guild standing = " + Standing.Label + " (" + Standing.Standing.To_Text() + ")."
+(
+    Banner = Banner,
+    Mara_Available_While_Held = Mara_Avail_While_Held,
+    Mara_Final_Balance = Ledger.Balance_Of("mara_acct"),
+    Tomas_Final_Balance = Ledger.Balance_Of("tomas_acct"),
+    Ledger_Balanced = Audit.Balanced,
+    Guild_Standing = Standing.Standing,
+    Guild_Label = Standing.Label,
+    Tomas_Reliability = Rep.Reliability
+)

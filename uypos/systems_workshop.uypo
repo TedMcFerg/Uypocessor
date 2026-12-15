@@ -1,0 +1,22 @@
+// @uypo-kind: app
+// @uypo-title: Systems Workshop
+// @uypo-description: Interactive stock, flow, and transfer sandbox built on Systems@0.1.0.
+// @uypo-kernel: strict
+// @uypo-tags: modeling, systems, starter
+
+Import Systems@"0.1.0" as S
+
+Supply_Bin := S.Default_Stock("Workshop Parts", "parts", 24, 100)
+Reserve_Bin := S.Default_Stock("Reserve Parts", "parts", 40, 100)
+
+Transfer_Summary := S.Transfer(Reserve_Bin, Supply_Bin, 12)
+Demand_Check := S.Assess_Supply(Supply_Bin, 30..38)
+
+Banner := "Systems Workshop initialized: Workshop Parts = " + Supply_Bin.Level.To_Text() + " parts."
+(
+    Banner = Banner,
+    Workshop = Supply_Bin.Level,
+    Reserve = Reserve_Bin.Level,
+    Transferred = Transfer_Summary.Moved,
+    Supply_Status = Demand_Check.Status
+)

@@ -1,0 +1,20 @@
+// @uypo-kind: app
+// @uypo-title: Dependency Studio
+// @uypo-description: Prerequisite DAG planner that orders Uypocessor add-on work into parallel layers.
+// @uypo-kernel: strict
+// @uypo-tags: planning, dag, starter
+
+Import Dependency_Planning@"1.0.0" as P
+
+Add_On_Tasks := [
+    P.Task.New("publish_addon", ["verify_tests", "update_catalog"]),
+    P.Task.New("update_catalog", ["write_dictionary", "write_uypo_script"]),
+    P.Task.New("verify_tests", ["write_dictionary", "write_uypo_script"]),
+    P.Task.New("write_uypo_script", ["design_boundary"]),
+    P.Task.New("write_dictionary", ["design_boundary"]),
+    P.Task.New("design_boundary")
+]
+
+Addon_Plan := P.Plan(Add_On_Tasks, Completed = ["design_boundary"])
+Banner := "Dependency Studio ready: " + Addon_Plan.Ready.Length().To_Text() + " parallel task(s) can start now."
+(Banner = Banner, Ready = Addon_Plan.Ready, Layers = Addon_Plan.Layers)

@@ -1,0 +1,45 @@
+// @uypo-kind: app
+// @uypo-title: Access Guard
+// @uypo-description: Composes Policy_Engine@1.0.0 and Time_And_Schedules@1.0.0 for default-deny governance, conflict auditing, and expiring exemptions.
+// @uypo-kernel: strict
+// @uypo-tags: core, policy, security, governance, time, starter
+
+Import Policy_Engine@"1.0.0" as Pol
+Import Time_And_Schedules@"1.0.0" as TS
+
+Clock := TS.Default_Clock("Gate_Clock", Unit = "hours", Start_At = 9, Units_Per_Day = 24)
+Guard := Pol.Default_Rule_Set("Station_Policy", Strategy = "Deny_Overrides")
+
+Guard.Add_Rule("allow-gardener", "Allow", "water", "greenhouse", Roles = ["gardener"], Priority = 100, Reason = "Gardeners may water greenhouse")
+Guard.Add_Rule("deny-maintenance", "Deny", "water", "greenhouse", Required_Tags = ["pipe_maintenance"], Priority = 200, Reason = "Water shut off for pipe maintenance")
+Guard.Add_Rule("allow-admin-all", "Allow", "*", "greenhouse", Roles = ["admin"], Priority = 50, Reason = "Admin baseline access")
+
+// Grant contractor a temporary 3-hour exemption (valid until hour 12)
+Guard.Grant_Exemption(
+    "ex-pipe-test",
+    Actor = "contractor_lee",
+    Action = "water",
+    Resource = "greenhouse",
+    Expires_At = 12,
+    Granted_By = "chief_ops",
+    Overrides_Deny = True,
+    Reason = "Pressure test during pipe maintenance"
+)
+
+Conflicts := Guard.Check_Conflicts()
+Normal_Blocked := Guard.Enforce(Pol.Request("sam", "water", "greenhouse", Roles = ["gardener"], Tags = ["pipe_maintenance"], At_Time = Clock.Now))
+Contractor_Ok := Guard.Enforce(Pol.Request("contractor_lee", "water", "greenhouse", Tags = ["pipe_maintenance"], At_Time = Clock.Now))
+
+// Advance clock 4 hours -> hour 13 (past Expires_At = 12), exemption expires automatically!
+Clock.Advance(4)
+Contractor_Expired := Guard.Enforce(Pol.Request("contractor_lee", "water", "greenhouse", Tags = ["pipe_maintenance"], At_Time = Clock.Now))
+
+Banner := "Access Guard audited " + Guard.Audit_Log.Length().To_Text() + " request(s) with " + Conflicts.Length().To_Text() + " overlapping rule pair(s)."
+(
+    Banner = Banner,
+    Conflicts = Conflicts.Length(),
+    Normal_Blocked = not Normal_Blocked.Allowed,
+    Contractor_Allowed_At_9 = Contractor_Ok.Allowed,
+    Contractor_Allowed_At_13 = Contractor_Expired.Allowed,
+    Audit_Count = Guard.Audit_Log.Length()
+)

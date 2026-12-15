@@ -1,0 +1,46 @@
+// @uypo-kind: app
+// @uypo-title: Route Scheduler
+// @uypo-description: Composes Spatial_Graph@1.0.0 and Time_And_Schedules@1.0.0 for timed travel, key-gated routing, cooldowns, and recurring events.
+// @uypo-kernel: strict
+// @uypo-tags: modeling, spatial, time, routing, starter
+
+Import Spatial_Graph@"1.0.0" as G
+Import Time_And_Schedules@"1.0.0" as TS
+
+Station := G.Default_Space("Haven_Station")
+Station.Add_Node("campus", "Haven Campus", Kind = "Region")
+Station.Add_Node("barn", "Supply Barn", Kind = "Room", Parent_ID = "campus")
+Station.Add_Node("yard", "Central Yard", Kind = "Room", Parent_ID = "campus")
+Station.Add_Node("trail", "North Trail", Kind = "Waypoint", Parent_ID = "campus")
+Station.Add_Node("greenhouse", "South Greenhouse", Kind = "Room", Parent_ID = "campus", Capacity = 2)
+
+Station.Connect("p-barn-yard", "barn", "yard", Cost = 2)
+Station.Connect("p-yard-gh", "yard", "greenhouse", Cost = 3, Locked = True, Key_Tag = "gh_key", Label = "Locked Gate")
+Station.Connect("p-yard-trail", "yard", "trail", Cost = 4)
+Station.Connect("p-trail-gh", "trail", "greenhouse", Cost = 4)
+
+Station.Place_Entity("courier", "barn")
+
+Clock := TS.Default_Clock("Station_Clock", Unit = "hours", Start_At = 6, Units_Per_Day = 24)
+Clock.Schedule("mist-cycle", "Greenhouse misting", Due_At = 8, Interval = 4, Remaining_Runs = 3, Tag = "irrigation")
+Clock.Schedule("noon-check", "Midday inspection", Due_At = 12, Tag = "audit")
+Clock.Register_Cooldown("pump_prime", Duration = 3)
+
+// Without key, courier takes the longer trail (2 + 4 + 4 = 10h). With gh_key, takes the gate (2 + 3 = 5h).
+Detour_Route := Station.Shortest_Path("barn", "greenhouse")
+Trip := Station.Travel_Entity("courier", "greenhouse", Keys = ["gh_key"])
+Arrival := Clock.Advance(Trip.Total_Cost)
+Clock.Trigger_Cooldown("pump_prime")
+
+Banner := "Courier arrived at " + Station.Locate_Entity("courier") + " in " + Trip.Total_Cost.To_Text() + " hours (Day " + Arrival.Day.To_Text() + ", hour " + Arrival.Time_Of_Day.To_Text() + ")."
+(
+    Banner = Banner,
+    Detour_Cost = Detour_Route.Total_Cost,
+    Taken_Path = Trip.Path,
+    Taken_Cost = Trip.Total_Cost,
+    Day = Arrival.Day,
+    Hour = Arrival.Time_Of_Day,
+    Fired_Events = Arrival.Fired.Length(),
+    Pump_Ready = Clock.Is_Ready("pump_prime"),
+    Pump_Remaining = Clock.Remaining_Cooldown("pump_prime")
+)

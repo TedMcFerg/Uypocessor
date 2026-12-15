@@ -1,0 +1,43 @@
+// @uypo-kind: app
+// @uypo-title: Inquiry Notebook
+// @uypo-description: Auditable claim, source, and falsifier ledger powered by Evidence_And_Inquiry@1.0.0.
+// @uypo-kernel: inquiry
+// @uypo-tags: cognitive, inquiry, evidence, starter
+
+Import Evidence_And_Inquiry@"1.0.0" as E
+
+Notebook := E.Default_Inquiry_Ledger("Uypocessor_Inquiry")
+
+Catalog_Source := E.Source_Artifact.New(
+    Artifact_ID = "src-catalog",
+    Title = "Dictionary_of_Dictionaries v0.2.0",
+    Origin_Kind = "Specification",
+    Location_Ref = "catalog/Dictionary_of_Dictionaries.uypo",
+    Notes = "Read-first discovery index for Uypocode modules and references."
+)
+Notebook.Register_Source(Catalog_Source)
+
+Claim_One := E.Claim.New(
+    Claim_ID = "clm-query-first",
+    Statement = "Querying the catalog before loading prevents unintended workspace mutations."
+)
+Claim_One.Support(
+    Link_ID = "lnk-1",
+    Source = Catalog_Source,
+    Warrant = "Dictionary_of_Dictionaries declares Does_Not_Grant = [Import, Registry_Write] and runs in isolation.",
+    Inference_Type = "Direct_Observation",
+    Strength = 0.95,
+    Verified = True
+)
+Claim_One.Add_Falsifier(
+    E.Falsifier.New(
+        Falsifier_ID = "fal-1",
+        Condition = "A catalog Search or Preview mutates active workspace bindings.",
+        Observable_Test = "Compare workspace revision before and after catalog lookup."
+    )
+)
+Notebook.Register_Claim(Claim_One)
+
+Audit := Notebook.Audit_Claim("clm-query-first", Require_Falsifier = True)
+Banner := "Inquiry Notebook ready: claim '" + Audit.Claim_ID + "' audited as " + Audit.Resulting_Status + "."
+(Banner = Banner, Ledger = Notebook.Label, Claim = Audit.Claim_ID, Status = Audit.Resulting_Status, Passed = Audit.Passed)

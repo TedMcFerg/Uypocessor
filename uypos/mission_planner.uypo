@@ -1,0 +1,67 @@
+// @uypo-kind: app
+// @uypo-title: Mission Planner
+// @uypo-description: Composes Decision_Matrix@1.0.0 and Goal_Deliberation@1.0.0 to choose a station upgrade under uncertainty and execute its plan with stall repair.
+// @uypo-kernel: strict
+// @uypo-tags: cognitive, decision, goals, planning, bdi, starter
+
+Import Decision_Matrix@"1.0.0" as DM
+Import Goal_Deliberation@"1.0.0" as GD
+
+// 1. Evaluate power upgrade options with a hard emissions veto and uncertain intervals
+Table := DM.Default_Table("Station_Power_Upgrade")
+Table.Add_Criterion("reliability", "Reliability (0-100)", Weight = 3, Direction = "Maximize")
+Table.Add_Criterion("cost", "Install Cost (k)", Weight = 2, Direction = "Minimize")
+Table.Add_Criterion("emissions", "Emissions Index", Weight = 1, Direction = "Minimize")
+Table.Add_Constraint("clean_air", "emissions", "<=", 20, Label = "Zero/low emissions cap")
+
+Table.Add_Option("solar", "Roof Solar Array")
+Table.Add_Option("wind", "Ridge Wind Turbine")
+Table.Add_Option("diesel", "Backup Diesel Generator")
+
+Table.Score("solar", "reliability", 82..90)
+Table.Score("solar", "cost", 18..22)
+Table.Score("solar", "emissions", 2)
+
+Table.Score("wind", "reliability", 68..78)
+Table.Score("wind", "cost", 12..16)
+Table.Score("wind", "emissions", 3)
+
+Table.Score("diesel", "reliability", 95)
+Table.Score("diesel", "cost", 10)
+Table.Score("diesel", "emissions", 85)
+
+Ranking := Table.Rank_Options("Mid")
+Cost_Sens := Table.Sensitivity_Check("cost")
+
+// 2. Adopt the winning option into a BDI deliberation cycle with subgoal + plan repair
+Agent := GD.Default_Deliberation("Station_Ops", Switch_Margin = 0.15, Max_Stalls = 2, Max_Depth = 3)
+Agent.Adopt_Goal("upgrade", "Install " + Ranking.Winner, Priority = 0.9, Urgency = 0.8)
+Agent.Add_Step("upgrade", "s-commission", "Commission power array")
+
+Agent.Adopt_Goal("prep_roof", "Prepare roof mounts", Priority = 0.8, Urgency = 0.8, Parent_ID = "upgrade")
+Agent.Add_Step("prep_roof", "s-bolt", "Install rail mounts")
+
+// Rival goal with slightly higher score won't thrash once active
+Agent.Adopt_Goal("paint_shed", "Paint tool shed", Priority = 0.3, Urgency = 0.2)
+
+First_Pick := Agent.Select_Intention()
+Repair := Agent.Handle_Stall("Missing stainless bolts", Recovery_Step_ID = "s-fetch", Recovery_Label = "Fetch stainless bolts from barn")
+Step1 := Agent.Advance_Plan("Fetched bolts")
+Step2 := Agent.Advance_Plan("Mounts bolted")
+
+Next_Pick := Agent.Select_Intention()
+Final_Step := Agent.Advance_Plan("Array online")
+
+Banner := "Mission Planner chose '" + Ranking.Winner + "' (vetoed: " + Ranking.Vetoed.Length().To_Text() + ") and completed goal '" + Final_Step.Goal_ID + "' (" + Final_Step.Goal_Status + ")."
+(
+    Banner = Banner,
+    Winner = Ranking.Winner,
+    Clear_Winner = Ranking.Clear_Winner,
+    Vetoed_Count = Ranking.Vetoed.Length(),
+    Cost_Can_Flip = Cost_Sens.Can_Flip,
+    First_Intention = First_Pick.Intention_ID,
+    Repair_Action = Repair.Action,
+    Subgoal_Status = Step2.Goal_Status,
+    Final_Goal = Next_Pick.Intention_ID,
+    Final_Status = Final_Step.Goal_Status
+)

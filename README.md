@@ -102,7 +102,27 @@ The [standalone language core](uypocessor/) and [shared dictionary library](dict
 
 Uypocessor now ships with its own self-contained processor home layout (`kernel/`, `dictionaries/`, `workspace/`):
 
-- `kernel/kernel_manifest.json` declares the kernel runtime module (`kernel/runtime_kernel.uypo`), built-in dictionary paths, workspace folder, guardrails, and prompt templates (`kernel/prompts/`).
+- `kernel/kernel_manifest.json` declares the default `general` kernel runtime (`kernel/runtime_kernel.uypo`), built-in dictionary paths, catalog lookup paths (`catalog/`, fallback `../Dictionaries`), `kernels/`, `uypos/`, `workspace/`, guardrails, and prompt templates (`kernel/prompts/`).
+- Boot into the streamlined **Human Boot Launcher** whenever no `.uypo` program is loaded yet (compact status header with `[1] Run a Uypo`, `[2] Resume Workspace`, `[3] Switch Kernel`, `[0] Quit`):
+
+```sh
+python -m uypocessor
+python -m uypocessor --boot --kernel strict
+```
+
+- Use the extensive **Machine Interface** (`uypocessor.machine_interface` / `--machine` / `external_cli`) when other programs, scripts, or agents need full structured access to discovery, kernel inspection/switching, catalog queries, add-on scaffolding, session RPC, or batch execution:
+
+```sh
+python -m uypocessor --machine --action capabilities
+python -m uypocessor --machine --action status
+python -m uypocessor --machine --request "{\"action\": \"list_uypos\", \"kind\": \"app\"}"
+python -m uypocessor --machine --stream
+python -m uypocessor.machine_interface --no-ollama --stream
+```
+
+- Quick one-off query flags also remain available (`--list-kernels`, `--list-uypos`, `--catalog "search feedback"`).
+
+- Selectable kernel profiles live in [kernels/](kernels/README.md) (`general`, `strict`, `builder`, `world`, `inquiry`), and runnable `.uypo` programs/apps live in [uypos/](uypos/README.md).
 - Load any `.uypo` file, `World_Manifest.json`, or world folder directly from the Uypocessor CLI:
 
 ```sh
